@@ -1,7 +1,11 @@
+# local host-specific configuration (bootstrapped from config.example.yaml)
+config.yaml
+
 # runtime artifacts
 control.log
 jobs/
 __pycache__/
 *.pyc
-# local UI screenshots (not published)
+
+# local UI screenshots
 test-screenshot*.png

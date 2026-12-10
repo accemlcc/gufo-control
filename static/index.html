@@ -159,13 +159,13 @@ de: {
   ext_newer: "neuere {v} verfügbar", ext_newer_title: "Registry bietet eine neuere Version als die eingebaute",
   upd_checkout: "Checkout", upd_remote: "Remote", upd_latest: "Neuestes Release", release: "Release",
   rel_fail: "n/a / Fehler", rel_notes: "Release-Notizen ({tag})", binaries: "Binaries",
-  bin_h: ["Pfad","Version","in Verwendung"], upd_btn: "gufo-Update prüfen &amp; installieren…",
+  bin_h: ["Pfad","Version","in Verwendung"], upd_btn: "gufo-Update prüfen & installieren…",
   upd_note: "Nur nach expliziter Bestätigung; Schritte + Changelog im Dialog.",
   jobs_none: "Keine Jobs in dieser Sitzung.", log_btn: "Log", log_full: "Vollständiges Job-Log", close: "Schließen",
   cancel: "Abbrechen", run: "Ausführen",
   log_title: "Log", log_refresh: "aktualisieren", log_control: "App-Kontroll-Log (control.log)",
   log_empty: "(leer)", log_err: "Fehler: ",
-  dr_suffix: "— Dry-Run", dr_checking: "pruefe…", err_title_modal: "Fehler",
+  dr_suffix: "— Dry-Run", dr_checking: "prüfe…", err_title_modal: "Fehler",
   dr_hints: "Hinweise / Nebenwirkungen:", dr_blocked: "Blockiert — Aktion wird abgelehnt:",
   dr_idem: "Idempotent: bereits Erreichtes wird nicht wiederholt; nur die geklickte Unit wird angefasst.",
   dr_ack: "Explizit bestätigen, dass diese AKTIVEN Units gestoppt werden:",
@@ -346,14 +346,17 @@ function renderExt(){
 function renderUpd(){
   const g=S.gufo||{}, u=g.update||{}, rel=g.latest_release, c=g.checkout||{};
   const H=t("bin_h");
-  let h='<div class="kv"><span>'+t("upd_checkout")+'</span><b><code>'+esc(c.path||"?")+'</code> '+(c.version_txt?esc(c.version_txt):"")+' @ '+(c.head||"?")+' ('+esc(c.branch||"?")+')'+(c.dirty?' <span class="badge b-err">dirty!</span>':'')+'</b></div>';
-  h+='<div class="kv"><span>'+t("upd_remote")+'</span><b><code class="ell" title="'+esc(c.remote||"")+'">'+esc(c.remote||"?")+'</code></b></div>';
-  h+='<div class="kv"><span>'+t("upd_latest")+'</span><b class="nw">'+(rel?esc(rel.tag)+' ('+esc(rel.date)+') <a href="'+esc(rel.url)+'" target="_blank">'+t("release")+'</a>':t("rel_fail"))+'</b></div>';
+  const chkTxt = c.exists
+    ? '<code>'+esc(c.path||"?")+'</code> '+(c.version_txt?esc(c.version_txt):"")+' @ '+(c.head||"?")+' ('+esc(c.branch||"?")+')'+(c.dirty?' <span class="badge b-err">dirty!</span>':'')
+    : '<span class="muted"><code>'+esc(c.path||"–")+'</code> (not found)</span>';
+  let h='<div class="kv"><span>'+t("upd_checkout")+'</span><b>'+chkTxt+'</b></div>';
+  h+='<div class="kv"><span>'+t("upd_remote")+'</span><b><code class="ell" title="'+esc(c.remote||"")+'">'+esc(c.remote||"–")+'</code></b></div>';
+  h+='<div class="kv"><span>'+t("upd_latest")+'</span><b class="nw">'+(rel?esc(rel.tag)+' ('+esc(rel.date)+') <a href="'+esc(rel.url)+'" target="_blank" rel="noopener">'+t("release")+'</a>':t("rel_fail"))+'</b></div>';
   h+='<details><summary>'+t("rel_notes",{tag:esc(rel?rel.tag:"?")})+'</summary><pre>'+esc(rel?rel.excerpt:"–")+'</pre></details>';
   h+='<h2 style="margin-top:12px">'+t("binaries")+'</h2><div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th></tr>';
   for(const b of (g.binaries||[])) h+='<tr><td><code class="ell" style="max-width:300px" title="'+esc(b.path)+'">'+esc(b.path.replace(/^\/home\/[^/]+\//,"~/"))+'</code></td><td><span class="ell" style="max-width:210px" title="'+esc(b.version||"")+'">'+esc(b.ver_label||b.version||("rc="+b.rc))+'</span></td><td><span class="ell" style="max-width:220px" title="'+esc((b.in_use_by||[]).join(", "))+'">'+esc((b.in_use_by||[]).join(", ")||"–")+'</span></td></tr>';
   h+='</table></div>';
-  h+='<p><button class="primary" data-act="update_gufo" data-target="latest">'+t("upd_btn")+'</button> <span class="muted">'+t("upd_note")+'</span></p>';
+  h+='<p><button class="primary" data-act="update_gufo" data-target="latest">'+esc(t("upd_btn"))+'</button> <span class="muted">'+esc(t("upd_note"))+'</span></p>';
   $("upd").innerHTML=h;
 }
 
@@ -378,9 +381,10 @@ function refreshLogOptions(){
   const sel=$("logsrc"), cur=sel.value;
   const opts=[["control",t("log_control")]];
   for(const u of (S.units||[])) if(u.log||u.managed) opts.push(["unit:"+u.unit, u.unit]);
-  for(const j of (S.jobs||[])) if(j.state==="running"||j.state==="queued") opts.push(["job:"+j.id,"JOB "+j.id]);
-  if(!opts.some(o=>o[0]===cur)) opts.push(["control",t("log_control")]);
-  sel.innerHTML=opts.map(([v,t2])=>'<option value="'+esc(v)+'"'+(v===cur?" selected":"")+'>'+esc(t2)+'</option>').join("");
+  for(const j of (S.jobs||[])) opts.push(["job:"+j.id,"JOB "+j.action+" "+j.target+" ("+j.state+")"]);
+  if(cur && cur.startsWith("job:") && !opts.some(o=>o[0]===cur)) opts.push([cur,"JOB "+cur.slice(4)]);
+  const nextVal = opts.some(o=>o[0]===cur) ? cur : "control";
+  sel.innerHTML=opts.map(([v,t2])=>'<option value="'+esc(v)+'"'+(v===nextVal?" selected":"")+'>'+esc(t2)+'</option>').join("");
 }
 async function loadLog(){
   const src=$("logsrc").value || "control";
@@ -468,7 +472,15 @@ document.addEventListener("click",ev=>{
   const b=ev.target.closest("button[data-act]");
   if(!b) return;
   const act=b.dataset.act, target=b.dataset.target;
-  if(act==="logjob"){ $("logsrc").value="job:"+target; loadLog(); return; }
+  if(act==="logjob"){
+    closeModal();
+    const sel=$("logsrc"), val="job:"+target;
+    if(![...sel.options].some(o=>o.value===val)) sel.add(new Option("JOB "+target, val));
+    sel.value=val;
+    loadLog();
+    $("logpane").scrollIntoView({behavior:"smooth", block:"center"});
+    return;
+  }
   if(act==="show-update"){ document.querySelector("#upd").scrollIntoView({behavior:"smooth"}); return; }
   if(act==="load"||act==="unload"){ const u=(S.units||[]).find(x=>x.id===target); openAction(act,target,u?u.label:target); return; }
   if(act==="install_model"){ openAction("install_model",target,t("act_model")); return; }

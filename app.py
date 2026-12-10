@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Gufo Control — local web app for start/stop/status of the gufo serve stack (M1).
+"""Gufo Control — local web UI for start/stop/status of the gufo serve stack.
 
-Stdlib-only + PyYAML (system-wide available, verified 2026-12-10). No build,
-no pip dependency. Binds only 127.0.0.1:8788 (config.yaml).
+Stdlib-only + PyYAML (no pip/build dependencies). Binds loopback only
+(127.0.0.1:8788 by default in config.yaml).
 
 Security model
 --------------
 - Actions only via POST /api/action with confirm=true; the server re-validates
-  (whitelist, unit state, port occupancy, RAM/VRAM headroom). Every action can
-  be fully previewed under /api/dryrun (incl. the stop-block side effects of
-  the serve scripts).
+  (whitelist, unit state, port occupancy, RAM/VRAM headroom, stop acknowledgments).
+  Every action can be previewed under /api/dryrun.
+- Loopback-only Host/Origin validation + mandatory application/json on POST.
 - Idempotent: active unit -> no-op; occupied port -> rejected; at most one
-  running job per unit.
-- All actions and errors: ~/gufo-control/control.log + journal (stdout).
-  No silent error handling.
-
-The config (config.yaml) maps units onto the existing pattern serve scripts
-(~/serve-*-m1.sh, verified as of 2026-12-10) — the scripts remain the single
-source of truth for serve logic (team convention skills/model-backends).
+  running job per target.
+- All actions and errors are written to control.log and stdout (journal).
 """
 from __future__ import annotations
 
@@ -67,10 +62,10 @@ MSG = {
         "de": "Unbekanntes Ziel '{target}' (nicht in config.yaml managed)"},
     "port-scan-partial": {
         "en": "Port scan incomplete: {err}",
-        "de": "Port-Scan unvollstaendig: {err}"},
+        "de": "Port-Scan unvollständig: {err}"},
     "noop-running": {
         "en": "No-op: {unit} is already running ({sub}).",
-        "de": "No-op: {unit} laeuft bereits ({sub})."},
+        "de": "No-op: {unit} läuft bereits ({sub})."},
     "sum-unit": {
         "en": "Unit: {unit} (currently {load}/{active})",
         "de": "Unit: {unit} (derzeit {load}/{active})"},
@@ -78,44 +73,44 @@ MSG = {
     "sum-model": {"en": "Model: {model}", "de": "Modell: {model}"},
     "script-missing": {
         "en": "Serve script missing/not executable: {script}",
-        "de": "Serve-Skript fehlt/nicht ausfuehrbar: {script}"},
+        "de": "Serve-Skript fehlt/nicht ausführbar: {script}"},
     "sum-script": {"en": "Script: {script}{env}", "de": "Skript: {script}{env}"},
     "bin-missing": {
         "en": "gufo binary missing/not executable: {bin}",
-        "de": "gufo-Binary fehlt/nicht ausfuehrbar: {bin}"},
+        "de": "gufo-Binary fehlt/nicht ausführbar: {bin}"},
     "sum-cmd": {
         "en": "Command: systemd-run --user --unit={unit} + {bin} {args}",
         "de": "Befehl: systemd-run --user --unit={unit} + {bin} {args}"},
     "model-missing": {
         "en": "Model '{id}' not installed ({status}) — run 'Install model' first",
-        "de": "Modell '{id}' nicht installiert ({status}) — zuerst 'Modell installieren' ausfuehren"},
+        "de": "Modell '{id}' nicht installiert ({status}) — zuerst 'Modell installieren' ausführen"},
     "model-path-missing": {"en": "Model path missing: {path}", "de": "Modellpfad fehlt: {path}"},
     "sum-modelpath": {"en": "Model path: {path}", "de": "Modellpfad: {path}"},
     "dir-nearly-empty": {
         "en": ("Model directory looks nearly empty ({gib} GiB via du — symlinks not counted). "
                "With symlink layout gufo decides at runtime; otherwise the load will fail."),
-        "de": ("Modellverzeichnis wirkt fast leer ({gib} GiB via du — Symlinks zaehlen nicht mit). "
-               "Bei Symlink-Layout entscheidet gufo zur Laufzeit; sonst schlaegt der Load fehl.")},
+        "de": ("Modellverzeichnis wirkt fast leer ({gib} GiB via du — Symlinks zählen nicht mit). "
+               "Bei Symlink-Layout entscheidet gufo zur Laufzeit; sonst schlägt der Load fehl.")},
     "port-busy": {
         "en": ("Port {port} occupied by PID {pid} ({proc}) — resolve manually; "
                "the app does not kill processes"),
-        "de": ("Port {port} belegt durch PID {pid} ({proc}) — manuell klaeren; "
+        "de": ("Port {port} belegt durch PID {pid} ({proc}) — manuell klären; "
                "die App tötet keine Prozesse")},
     "stop-active": {
         "en": "{unit} is ACTIVE and will be stopped by the serve script",
-        "de": "{unit} laeuft AKTIV und wird vom Serve-Skript gestoppt"},
+        "de": "{unit} läuft AKTIV und wird vom Serve-Skript gestoppt"},
     "note": {"en": "Note: {note}", "de": "Hinweis: {note}"},
     "gpu-warn": {
         "en": ("GPU usage currently {vp}% (>= {pct}%) — gufo uses GTT (shared RAM); "
                "RAM availability is decisive, but it is tight."),
         "de": ("GPU-Auslastung aktuell {vp}% (>= {pct}%) — gufo nutzt GTT (geteiltes RAM); "
-               "massgebend ist die RAM-Verfuegbarkeit, aber die Lage ist knapp.")},
+               "maßgebend ist die RAM-Verfügbarkeit, aber die Lage ist knapp.")},
     "vram-err": {"en": "VRAM measurement: {err}", "de": "VRAM-Messung: {err}"},
     "mem-fail": {
         "en": ("RAM measurement failed (/proc/meminfo) — headroom check skipped; "
                "the load attempt may still fail."),
-        "de": ("RAM-Messung fehlgeschlagen (/proc/meminfo) — Headroom-Check uebersprungen; "
-               "der Ladeversuch koennte trotzdem fehlschlagen.")},
+        "de": ("RAM-Messung fehlgeschlagen (/proc/meminfo) — Headroom-Check übersprungen; "
+               "der Ladeversuch könnte trotzdem fehlschlagen.")},
     "headroom-phys": {
         "en": ("Model resident estimate {res} GiB exceeds the physically usable RAM limit "
                "{ceiling} GiB (MemTotal {total} GiB − reserve {reserve} GiB) — a load would be pointless"),
@@ -132,10 +127,10 @@ MSG = {
     "headroom-line": {
         "en": ("RAM available {avail} GiB | model resident estimate {res} GiB ({meas}) | "
                "required ~{req} GiB"),
-        "de": ("RAM verfuegbar {avail} GiB | Modell-Resident-Schaetzung {res} GiB "
+        "de": ("RAM verfügbar {avail} GiB | Modell-Resident-Schätzung {res} GiB "
                "({meas}) | erforderlich ~{req} GiB")},
     "meas-measured": {"en": "measured", "de": "gemessen"},
-    "meas-estimated": {"en": "estimated", "de": "geschaetzt"},
+    "meas-estimated": {"en": "estimated", "de": "geschätzt"},
     "hint-unload": {
         "en": "Tip: unload active units first (Service card, with confirmation), then load again.",
         "de": "Tipp: zuerst aktive Units entladen (Service-Karte, mit Bestätigung), dann erneut laden."},
@@ -145,7 +140,7 @@ MSG = {
                "processes or choose a smaller model; the app does not force a load with OOM risk."),
         "de": ("Hinweis: Es ist gerade nichts anderes geladen — das Modell passt selbst auf "
                "leeren Stack nicht (~{req} GiB erforderlich vs {avail} GiB frei). Erst RAM bei "
-               "anderen Prozern freischaufen oder kleineres Modell waehlen; die App erzwingt "
+               "anderen Prozessen freischaufeln oder kleineres Modell wählen; die App erzwingt "
                "keinen Load mit OOM-Risiko.")},
     "headroom": {"en": "RAM headroom insufficient: {line} — {hint}",
                  "de": "RAM-Headroom unzureichend: {line} — {hint}"},
@@ -153,26 +148,26 @@ MSG = {
     "tight-margin": {
         "en": ("Tight: only {margin} GiB above the requirement; large contexts (up to 256K "
                "KV cache) could overshoot — keep an eye on RAM after the load."),
-        "de": ("Knappheit: nur {margin} GiB ueber dem Erfordernis; grosse Kontexte "
-               "(bis 256K KV-Cache) koennten das ueberschiessen — RAM nach dem "
+        "de": ("Knappheit: nur {margin} GiB über dem Erfordernis; große Kontexte "
+               "(bis 256K KV-Cache) könnten das überschießen — RAM nach dem "
                "Load im Auge behalten.")},
     "headroom-unclear": {
         "en": ("RAM headroom unclear, conservatively rejected: model on disk {disk} GiB > "
                "available {avail} GiB; no resident estimate in config.yaml"),
         "de": ("RAM-Headroom unklar, konservativ abgelehnt: Modell auf Platte {disk} GiB > "
-               "verfuegbar {avail} GiB; keine Resident-Schaetzung in config.yaml")},
+               "verfügbar {avail} GiB; keine Resident-Schätzung in config.yaml")},
     "resident-missing-warn": {
         "en": ("No resident value in config.yaml — conservative check only "
                "(disk {disk} GiB vs available {avail} GiB)."),
-        "de": ("Kein Resident-Wert in config.yaml — nur konservative Pruefung "
-               "(Platte {disk} GiB vs. verfuegbar {avail} GiB).")},
+        "de": ("Kein Resident-Wert in config.yaml — nur konservative Prüfung "
+               "(Platte {disk} GiB vs. verfügbar {avail} GiB).")},
     "unload-unknown": {
         "en": "'{target}' is not a managed model — read-only units cannot be stopped",
-        "de": "'{target}' ist kein verwaltetes Modell — read-only Units koennen nicht gestoppt werden"},
+        "de": "'{target}' ist kein verwaltetes Modell — read-only Units können nicht gestoppt werden"},
     "sum-unload-action": {
         "en": "Action: systemctl --user stop {unit} (only this unit)",
         "de": "Aktion: systemctl --user stop {unit} (nur diese Unit)"},
-    "noop-not-running": {"en": "No-op: unit not running.", "de": "No-op: Unit laeuft nicht."},
+    "noop-not-running": {"en": "No-op: unit not running.", "de": "No-op: Unit läuft nicht."},
     "label-model": {"en": "Model {target}", "de": "Modell {target}"},
     "models-list-fail": {"en": "gufo model list failed: {err}",
                           "de": "gufo model list fehlgeschlagen: {err}"},
@@ -209,6 +204,9 @@ MSG = {
     "steps-header": {"en": "Steps:", "de": "Schritte:"},
     "step-verify": {"en": "  5. Verification: {path}/bin/gufo --version",
                     "de": "  5. Verifikation: {path}/bin/gufo --version"},
+    "checkout-missing": {
+        "en": "gufo git checkout not found: {path} (configure gufo.checkout in config.yaml)",
+        "de": "gufo-Git-Checkout nicht gefunden: {path} (gufo.checkout in config.yaml konfigurieren)"},
     "dirty": {
         "en": ("Checkout {path} has local changes (git status not empty) — checkout would "
                "endanger them; resolve manually first"),
@@ -395,12 +393,30 @@ def load_config() -> dict:
 
 
 CFG = load_config()
+LOG_PATH = Path(CFG.get("app", {}).get("log_file") or (BASE / "control.log"))
 APP_PORT = int(CFG["app"]["port"])
 APP_HOST = CFG["app"].get("host", "127.0.0.1")
 RES = CFG.get("resources", {})
 HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
 RESERVE_GIB = float(RES.get("reserve_gib", 8))
 VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+
+
+def gufo_bin() -> str:
+    """Resolve the active gufo CLI binary: config bin_release -> PATH -> latest state binary."""
+    cfg_bin = CFG.get("gufo", {}).get("bin_release") or ""
+    if cfg_bin and os.access(cfg_bin, os.X_OK):
+        return cfg_bin
+    in_path = shutil.which("gufo")
+    if in_path:
+        return in_path
+    state_dir = Path(CFG.get("gufo", {}).get("state_dir") or (Path.home() / ".local/state"))
+    if state_dir.is_dir():
+        cands = [p for p in state_dir.glob("gufo-*/bin/gufo") if p.is_file() and os.access(p, os.X_OK)]
+        if cands:
+            cands.sort(key=lambda p: semver(p.parent.parent.name), reverse=True)
+            return str(cands[0])
+    return cfg_bin or "gufo"
 
 LOG_LOCK = threading.Lock()
 ERRORS_LOCK = threading.Lock()
@@ -468,9 +484,10 @@ def unit_state(unit: str) -> dict:
 
 
 def list_units_gufo() -> list:
-    """All loaded/managed gufo*/hermes* units (discovery, read-only)."""
+    """All loaded/managed gufo* units plus any units explicitly listed in config.yaml."""
     _, out, _ = sysctl("list-units", "--all", "--no-pager", timeout=20)
     _, out2, _ = sysctl("list-unit-files", "--no-pager", timeout=20)
+    cfg_units = {e["unit"] for e in CFG.get("managed", []) + CFG.get("readonly", []) if e.get("unit")}
     found: dict = {}
     for text in (out, out2):
         for line in text.splitlines():
@@ -481,7 +498,7 @@ def list_units_gufo() -> list:
             if not parts or not UNIT_RE.match(parts[0]):
                 continue
             name = parts[0]
-            if not re.match(r"^(gufo|hermes)", name):
+            if not (name.startswith("gufo") or name in cfg_units):
                 continue
             e = found.setdefault(name, {"unit": name})
             if len(parts) >= 5:  # list-units: LOAD ACTIVE SUB DESC
@@ -626,8 +643,16 @@ def cached(key: str, ttl: float, fn):
     return (e[1] if e else None), True
 
 
+def refresh_cache_sync(key: str, fn):
+    """Synchronously refresh a cache entry and return its fresh value."""
+    data = fn()
+    with CACHE_LOCK:
+        _CACHE[key] = (time.time(), data)
+    return data
+
+
 def collect_models_gufo() -> dict:
-    binp = CFG["gufo"]["bin_release"]
+    binp = gufo_bin()
     rc, out, err = run([binp, "model", "list"], timeout=120)
     rows = []
     for line in out.splitlines():
@@ -679,7 +704,7 @@ def _script_bins() -> list:
             txt = Path(sp).expanduser().read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for m in re.finditer(r'GUFO_BIN="([^"]+)"', txt):
+        for m in re.finditer(r'GUFO_BIN=["\']?([^"\'\s]+)["\']?', txt):
             b = Path(m.group(1)).expanduser()
             if not (b.is_file() and os.access(b, os.X_OK)):
                 continue
@@ -696,7 +721,7 @@ def collect_extensions() -> dict:
     release. Merge across all relevant binaries (release + script GUFO_Bins +
     collect_versions); priority installed > built-in > registry.
     installed = only [installed] lines (ground truth: installed.json)."""
-    bins = [CFG["gufo"]["bin_release"]] + _script_bins()
+    bins = [gufo_bin()] + _script_bins()
     for b in (collect_versions_cached() or {}).get("binaries", []):
         if b["path"] not in bins:
             bins.append(b["path"])
@@ -776,7 +801,7 @@ def gufo_sdk_dir() -> str | None:
     cfgp = CFG["gufo"].get("sdk_dir")
     if cfgp and Path(cfgp).expanduser().is_dir():
         return str(Path(cfgp).expanduser())
-    m = re.search(r"gufo-(\d+\.\d+\.\d+)", CFG["gufo"]["bin_release"])
+    m = re.search(r"gufo-(\d+\.\d+\.\d+)", gufo_bin())
     ver = m.group(1) if m else None
     if ver:
         p = Path(CFG["gufo"]["state_dir"]) / f"gufo-{ver}-sdk" / "lib" / "gufo" / "sdk"
@@ -785,6 +810,12 @@ def gufo_sdk_dir() -> str | None:
         for p in sorted(Path("/nix/store").glob(f"*gufo-{ver}-sdk*/lib/gufo/sdk")):
             if p.is_dir():
                 return str(p)
+    # Fallback: any sibling sdk/ directory next to the gufo binary (e.g. local build/sdk)
+    bp = Path(gufo_bin())
+    if bp.is_file():
+        for cand in (bp.parent / "sdk", bp.parent.parent / "lib" / "gufo" / "sdk"):
+            if cand.is_dir():
+                return str(cand)
     return None
 
 
@@ -792,8 +823,12 @@ def collect_versions() -> dict:
     state_dir = Path(CFG["gufo"]["state_dir"])
     checkout = Path(CFG["gufo"]["checkout"])
     cands: dict = {}
-    for p in sorted(state_dir.glob("gufo-*/bin/gufo")):
-        cands.setdefault(os.path.realpath(p), str(p))
+    gb = gufo_bin()
+    if gb and os.access(gb, os.X_OK):
+        cands.setdefault(os.path.realpath(gb), gb)
+    if state_dir.is_dir():
+        for p in sorted(state_dir.glob("gufo-*/bin/gufo")):
+            cands.setdefault(os.path.realpath(p), str(p))
     bdir = checkout / "build"
     if bdir.is_dir():
         for p in sorted(bdir.glob("*/gufo")):
@@ -808,7 +843,7 @@ def collect_versions() -> dict:
         raw = txt[0][:100] if txt else None
         vm = re.search(r"gufo-(\d+\.\d+\.\d+)", str(p))
         short = raw.replace("gufo version development", "dev").strip() if raw else None
-        label = raw if (vm and vm.group(1) in raw) else ((vm.group(1) + " · ") if vm else "") + (short or "kein Version-Output")
+        label = raw if (vm and vm.group(1) in raw) else ((vm.group(1) + " · ") if vm else "") + (short or "no version output")
         bins.append({"path": p, "realpath": rp, "version": raw,
                      "ver_label": label, "rc": rc})
     info = {"path": str(checkout), "exists": checkout.is_dir()}
@@ -1044,7 +1079,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
                                     "message": msg("port-busy", lang, port=entry["port"], pid=pm["pid"],
                                                    proc=pm.get("proc"))})
         for b in _active_stops(entry, lang):
-            res["blocking"].append(b)
+            res["warnings"].append(b["message"])
             res["ack_required"].append(b["ack"])
         for s in entry.get("side_effects", []):
             res["warnings"].append(s)
@@ -1149,7 +1184,10 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             f"  4. ln -sfn <nix-store-path> {tagdir}",
             msg("step-verify", lang, path=tagdir),
         ]
-        if chk.get("dirty"):
+        if not chk.get("exists"):
+            res["blocking"].append({"code": "checkout-missing",
+                                    "message": msg("checkout-missing", lang, path=chk.get("path"))})
+        elif chk.get("dirty"):
             res["blocking"].append({"code": "dirty",
                                     "message": msg("dirty", lang, path=chk.get("path"))})
         if not nixp:
@@ -1172,12 +1210,16 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             res["blocking"].append({"code": "unknown-ext",
                                     "message": msg("unknown-ext-update", lang, target=target)})
             return res
+        sdk = gufo_sdk_dir()
+        if sdk is None:
+            res["blocking"].append({"code": "sdk-missing", "message": msg("job-sdk-missing", lang)})
         res["summary"] = [
             f"Extension: {target} {row.get('version') or ''} {row.get('note', '')}".strip(),
-            msg("sum-cmd-line", lang, cmd=f"gufo extension update {target}"),
+            msg("sum-cmd-line", lang, cmd=f"{gufo_bin()} extension update {target}"),
+            f"SDK: {sdk or '?'}",
             msg("ext-upd-build", lang),
         ]
-        res["ok"] = True
+        res["ok"] = not res["blocking"]
         return res
     if action == "install_extension":
         ext = cached("extensions", 60, collect_extensions)[0] or {}
@@ -1202,11 +1244,13 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
                                     "message": msg("ext-incompatible", lang, target=target,
                                                    note=row.get("note", ""))})
             return res
-        binp = CFG["gufo"]["bin_release"]
+        binp = gufo_bin()
         bv = cached("versions", 600, collect_versions)[0] or {}
         binver = next((b["ver_label"] for b in bv.get("binaries", [])
                        if os.path.realpath(b["path"]) == os.path.realpath(binp)), "?")
         sdk = gufo_sdk_dir()
+        if sdk is None:
+            res["blocking"].append({"code": "sdk-missing", "message": msg("job-sdk-missing", lang)})
         res["summary"] = [
             f"Extension: {target} {row.get('version') or ''} (Registry)",
             msg("sum-cmd-line", lang, cmd=f"{binp} extension install {target}"),
@@ -1219,7 +1263,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             msg("ext-inst-warn-2", lang),
             msg("ext-inst-warn-3", lang, bin=binp, target=target),
         ]
-        res["ok"] = True
+        res["ok"] = not res["blocking"]
         return res
 
     res["blocking"].append({"code": "unknown-action", "message": msg("unknown-action", lang, action=action)})
@@ -1413,10 +1457,10 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                 return
 
             if action == "install_model":
-                binp = CFG["gufo"]["bin_release"]
+                binp = gufo_bin()
                 rc, out = _step(jid, "gufo-model-install",
                                 [binp, "model", "install", target], 3600, logfh=logfh, lang=lang)
-                cached("models", 0, collect_models_gufo)  # invalidate cache (ttl=0)
+                refresh_cache_sync("models", collect_models_gufo)
                 if rc == 0:
                     _job_set(jid, state="done", rc=0, ended=now_ts())
                     log("OK", f"install_model {target}: done")
@@ -1479,10 +1523,17 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                 return
 
             if action == "update_extension":
-                binp = CFG["gufo"]["bin_release"]
+                binp = gufo_bin()
+                sdk = gufo_sdk_dir()
+                if sdk is None:
+                    _job_set(jid, state="failed", rc=2, ended=now_ts(),
+                             error=msg("job-sdk-missing", lang))
+                    log("FAIL", "update_extension: SDK missing")
+                    return
                 rc, out = _step(jid, "gufo-extension-update",
-                                [binp, "extension", "update", target], 1800, logfh=logfh, lang=lang)
-                cached("extensions", 0, collect_extensions)
+                                [binp, "extension", "update", target], 1800,
+                                env={**os.environ, "GUFO_SDK_DIR": sdk}, logfh=logfh, lang=lang)
+                refresh_cache_sync("extensions", collect_extensions)
                 if rc == 0:
                     _job_set(jid, state="done", rc=0, ended=now_ts())
                     log("OK", f"update_extension {target}: done")
@@ -1492,7 +1543,7 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                     log("FAIL", f"update_extension {target}: rc={rc}")
                 return
             if action == "install_extension":
-                binp = CFG["gufo"]["bin_release"]
+                binp = gufo_bin()
                 sdk = gufo_sdk_dir()
                 if sdk is None:
                     _job_set(jid, state="failed", rc=2, ended=now_ts(),
@@ -1502,15 +1553,12 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                 rc, out = _step(jid, "gufo-extension-install",
                                 [binp, "extension", "install", target], 1800,
                                 env={**os.environ, "GUFO_SDK_DIR": sdk}, logfh=logfh, lang=lang)
-                cached("extensions", 0, collect_extensions)  # invalidate cache (ttl=0)
-                chk = cached("extensions", 0, collect_extensions)[0] or {}
+                chk = refresh_cache_sync("extensions", collect_extensions) or {}
                 okrow = next((r for r in chk.get("rows", [])
                               if r["name"] == target and r["installed"]), None)
                 if rc == 0 and not okrow:
-                    # gufo may write installed.json asynchronously - recollect once
-                    # before warning about a missing installed line
-                    time.sleep(3)
-                    chk = cached("extensions", 0, collect_extensions)[0] or {}
+                    time.sleep(2)
+                    chk = refresh_cache_sync("extensions", collect_extensions) or {}
                     okrow = next((r for r in chk.get("rows", [])
                                   if r["name"] == target and r["installed"]), None)
                 if rc == 0 and okrow:
@@ -1613,7 +1661,8 @@ def build_status() -> dict:
     with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(fill, units.values()))
     unit_list = sorted(units.values(), key=lambda x: (not x.get("managed"), x["unit"]))
-    LAST_UNITS = unit_list
+    with HEALTH_LOCK:
+        LAST_UNITS = unit_list
 
     binaries = (versions or {}).get("binaries", [])
     script_use: dict = {}
@@ -1625,7 +1674,7 @@ def build_status() -> dict:
             stxt = Path(sp).expanduser().read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for m in re.finditer(r'GUFO_BIN="([^"]+)"', stxt):
+        for m in re.finditer(r'GUFO_BIN=["\']?([^"\'\s]+)["\']?', stxt):
             script_use.setdefault(os.path.realpath(m.group(1)), set()).add(
                 e.get("unit") or e["id"])
     for b in binaries:
@@ -1748,9 +1797,15 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if src.startswith("unit:"):
             unit = src[5:]
+            if not UNIT_RE.match(unit):
+                return None
             for e in CFG.get("managed", []) + CFG.get("readonly", []):
                 if e["unit"] == unit and e.get("log"):
                     return e["log"]
+            with HEALTH_LOCK:
+                known_units = {u["unit"] for u in LAST_UNITS}
+            if unit not in known_units:
+                return None
             stem = Path(unit).stem
             for cand in (Path.home() / f"gufo-{stem}.log", Path.home() / f"{stem}.log"):
                 if cand.is_file():
@@ -1854,7 +1909,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(409, {"ok": False, "dryrun": pre})
                 return
             acks = set(body.get("acks") or [])
-            missing = [b["ack"] for b in pre.get("ack_required", []) if b["ack"] not in acks]
+            missing = [u for u in pre.get("ack_required", []) if u not in acks]
             if missing:
                 self._send(409, {"ok": False, "dryrun": pre,
                                  "error": msg("http-acks-missing", lang,
@@ -1875,6 +1930,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     pm, _ = port_map()
     if APP_PORT in pm:
         occ = pm[APP_PORT]
@@ -1883,7 +1939,7 @@ def main() -> int:
     log("START", f"Gufo Control {APP_VERSION} on http://{APP_HOST}:{APP_PORT} (PID {os.getpid()})")
     for key, ttl, fn in (("versions", 600, collect_versions),
                           ("models", 300, collect_models_gufo),
-                          ("extensions", 300, collect_extensions),
+                          ("extensions", 60, collect_extensions),
                           ("releases", 1800, collect_releases),
                           ("disk", 600, scan_disk),
                           ("discovered_units", 60, list_units_gufo)):

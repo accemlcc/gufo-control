@@ -1,0 +1,132 @@
+# Gufo Control — example configuration
+#
+# Copy to config.yaml (install.sh does this automatically on first run) and
+# adjust paths, models, and ports to match your machine.
+#
+# Security: everything listed under `managed` is an explicit whitelist — only
+# configured entries get Load/Unload buttons.
+
+app:
+  host: 127.0.0.1          # loopback only (no authentication built in)
+  port: 8788
+  poll_interval_s: 3
+  log_file: ~/gufo-control/control.log
+
+gufo:
+  # Optional local git checkout of https://github.com/gufo-org/gufo (used for
+  # the built-in git + nix update flow; can be left as-is if unused).
+  checkout: ~/work/gufo
+  state_dir: ~/.local/state
+  # Path to your gufo CLI binary. If empty or missing, Gufo Control falls back
+  # to `gufo` in PATH or the newest ~/.local/state/gufo-*/bin/gufo.
+  bin_release: ""
+  # Optional explicit SDK path for `gufo extension install/update`
+  # (auto-detected from state_dir / /nix/store / sibling sdk/ if omitted).
+  # sdk_dir: ~/.local/state/gufo-0.41.0-sdk/lib/gufo/sdk
+  models_dir: ~/.local/share/gufo/models
+  manual_models_dir: ~/models
+  releases_api: https://api.github.com/repos/gufo-org/gufo/releases
+  extension_registry: https://github.com/gufo-org/gufo-extension
+
+resources:
+  reserve_gib: 8           # minimum free RAM kept in reserve before loading
+  headroom_factor: 1.2     # safety multiplier for estimated resident sizes
+  vram_warn_pct: 90        # warning threshold for rocm-smi VRAM %
+
+update:
+  nix_package: release     # flake output: release | default | sdk | release-sdk
+
+# --------------------------------------------------------------------------- #
+# Managed services (Load / Unload buttons)
+#
+# Two modes are supported:
+#   kind: direct  — Gufo Control launches `gufo serve ...` via systemd-run
+#   kind: script  — Gufo Control runs your existing launcher script (e.g. ~/serve-*.sh)
+# --------------------------------------------------------------------------- #
+managed:
+  # Example 1: Direct launch via systemd-run (no wrapper script required)
+  - id: qwen4-35b
+    label: "Qwen4 35B-A3B (LLM, :8101)"
+    unit: gufo-qwen4.service
+    kind: direct
+    bin: ~/.local/state/gufo-0.41.0/bin/gufo
+    args:
+      - serve
+      - llm
+      - -m
+      - ~/.local/share/gufo/models/qwen4-35b-a3b-q4
+      - --served-model-name
+      - Qwen4-35B-A3B
+      - -i
+      - 127.0.0.1
+      - -p
+      - "8101"
+    model_install_id: qwen4-35b-a3b-q4
+    model_label: "gufo store: qwen4-35b-a3b-q4"
+    model_path: ~/.local/share/gufo/models/qwen4-35b-a3b-q4
+    port: 8101
+    host: 127.0.0.1
+    resident_gib: 40
+    resident_estimated: true
+    start_timeout_s: 600
+    log: ~/gufo-qwen4.log
+    script_stops: []
+    side_effects:
+      - "Starts transient unit gufo-qwen4.service on 127.0.0.1:8101"
+
+  # Example 2: Small embedding model (fast test / utility service)
+  - id: embeddinggemma2
+    label: "EmbeddingGemma 2 (embeddings, :8095)"
+    unit: gufo-embedding.service
+    kind: direct
+    bin: ~/.local/state/gufo-0.41.0/bin/gufo
+    args:
+      - serve
+      - embedding
+      - -m
+      - ~/.local/share/gufo/models/embeddinggemma-2
+      - --served-model-name
+      - EmbeddingGemma-2
+      - -i
+      - 127.0.0.1
+      - -p
+      - "8095"
+    model_install_id: embeddinggemma-2
+    model_label: "gufo store: embeddinggemma-2 (1.5 GB)"
+    model_path: ~/.local/share/gufo/models/embeddinggemma-2
+    port: 8095
+    host: 127.0.0.1
+    resident_gib: 3
+    resident_estimated: true
+    start_timeout_s: 240
+    log: ~/gufo-embedding.log
+    script_stops: []
+    side_effects:
+      - "Starts transient unit gufo-embedding.service on 127.0.0.1:8095"
+
+  # Example 3: Existing launcher script (uncomment and point to your own script)
+  # - id: my-image-model
+  #   label: "FLUX Klein (image, :8094)"
+  #   unit: gufo-flux-klein.service
+  #   kind: script
+  #   script: ~/serve-flux-klein.sh
+  #   env: {FLUX_MODEL: flux3}
+  #   port: 8094
+  #   host: 127.0.0.1
+  #   model_label: "~/models/flux-3-image-klein"
+  #   model_path: ~/models/flux-3-image-klein
+  #   resident_gib: 19
+  #   resident_estimated: false
+  #   start_timeout_s: 300
+  #   log: ~/gufo-flux-klein.log
+  #   script_stops: [gufo-qwen4.service, gufo-flux-klein.service]
+  #   side_effects:
+  #     - "Stops other running gufo units listed in script_stops before starting"
+
+# --------------------------------------------------------------------------- #
+# Read-only units (status visible in UI, no Start/Stop buttons)
+# --------------------------------------------------------------------------- #
+readonly:
+  - unit: gufo-image-studio.service
+    label: "Gufo Image Studio UI (:8787), read-only"
+    port: 8787
