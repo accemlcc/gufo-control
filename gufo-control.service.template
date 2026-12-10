@@ -1,0 +1,16 @@
+[Unit]
+Description=Gufo Control — web UI for the gufo serve stack (127.0.0.1:8788)
+Documentation=file://__BASE__/README.md
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=__BASE__
+ExecStart=/usr/bin/python3 __BASE__/app.py
+Restart=on-failure
+RestartSec=3
+# Logs:   journalctl --user -u gufo-control -f
+# Actions: __BASE__/control.log   Job logs: __BASE__/jobs/
+
+[Install]
+WantedBy=default.target

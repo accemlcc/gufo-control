@@ -1,0 +1,1905 @@
+#!/usr/bin/env python3
+"""Gufo Control — local web app for start/stop/status of the gufo serve stack (M1).
+
+Stdlib-only + PyYAML (system-wide available, verified 2026-12-10). No build,
+no pip dependency. Binds only 127.0.0.1:8788 (config.yaml).
+
+Security model
+--------------
+- Actions only via POST /api/action with confirm=true; the server re-validates
+  (whitelist, unit state, port occupancy, RAM/VRAM headroom). Every action can
+  be fully previewed under /api/dryrun (incl. the stop-block side effects of
+  the serve scripts).
+- Idempotent: active unit -> no-op; occupied port -> rejected; at most one
+  running job per unit.
+- All actions and errors: ~/gufo-control/control.log + journal (stdout).
+  No silent error handling.
+
+The config (config.yaml) maps units onto the existing pattern serve scripts
+(~/serve-*-m1.sh, verified as of 2026-12-10) — the scripts remain the single
+source of truth for serve logic (team convention skills/model-backends).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+import yaml
+
+APP_VERSION = "0.1.0"
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.yaml"
+LOG_PATH = BASE / "control.log"
+JOBS_DIR = BASE / "jobs"
+STATIC_DIR = BASE / "static"
+
+UNIT_RE = re.compile(r"^\S+\.(service|socket|timer|path|mount|slice|target)$")
+VER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+# --------------------------------------------------------------------------- #
+# i18n — EN ist Default, DE optional (Client sendet X-Gufo-Lang)
+# --------------------------------------------------------------------------- #
+
+def lang_from(headers) -> str:
+    v = (headers.get("X-Gufo-Lang") or "").strip().lower()
+    return v if v in ("en", "de") else "en"
+
+
+MSG = {
+    "unknown-target": {
+        "en": "Unknown target '{target}' (not in config.yaml managed)",
+        "de": "Unbekanntes Ziel '{target}' (nicht in config.yaml managed)"},
+    "port-scan-partial": {
+        "en": "Port scan incomplete: {err}",
+        "de": "Port-Scan unvollstaendig: {err}"},
+    "noop-running": {
+        "en": "No-op: {unit} is already running ({sub}).",
+        "de": "No-op: {unit} laeuft bereits ({sub})."},
+    "sum-unit": {
+        "en": "Unit: {unit} (currently {load}/{active})",
+        "de": "Unit: {unit} (derzeit {load}/{active})"},
+    "sum-port": {"en": "Port: {port} on {host}", "de": "Port: {port} auf {host}"},
+    "sum-model": {"en": "Model: {model}", "de": "Modell: {model}"},
+    "script-missing": {
+        "en": "Serve script missing/not executable: {script}",
+        "de": "Serve-Skript fehlt/nicht ausfuehrbar: {script}"},
+    "sum-script": {"en": "Script: {script}{env}", "de": "Skript: {script}{env}"},
+    "bin-missing": {
+        "en": "gufo binary missing/not executable: {bin}",
+        "de": "gufo-Binary fehlt/nicht ausfuehrbar: {bin}"},
+    "sum-cmd": {
+        "en": "Command: systemd-run --user --unit={unit} + {bin} {args}",
+        "de": "Befehl: systemd-run --user --unit={unit} + {bin} {args}"},
+    "model-missing": {
+        "en": "Model '{id}' not installed ({status}) — run 'Install model' first",
+        "de": "Modell '{id}' nicht installiert ({status}) — zuerst 'Modell installieren' ausfuehren"},
+    "model-path-missing": {"en": "Model path missing: {path}", "de": "Modellpfad fehlt: {path}"},
+    "sum-modelpath": {"en": "Model path: {path}", "de": "Modellpfad: {path}"},
+    "dir-nearly-empty": {
+        "en": ("Model directory looks nearly empty ({gib} GiB via du — symlinks not counted). "
+               "With symlink layout gufo decides at runtime; otherwise the load will fail."),
+        "de": ("Modellverzeichnis wirkt fast leer ({gib} GiB via du — Symlinks zaehlen nicht mit). "
+               "Bei Symlink-Layout entscheidet gufo zur Laufzeit; sonst schlaegt der Load fehl.")},
+    "port-busy": {
+        "en": ("Port {port} occupied by PID {pid} ({proc}) — resolve manually; "
+               "the app does not kill processes"),
+        "de": ("Port {port} belegt durch PID {pid} ({proc}) — manuell klaeren; "
+               "die App tötet keine Prozesse")},
+    "stop-active": {
+        "en": "{unit} is ACTIVE and will be stopped by the serve script",
+        "de": "{unit} laeuft AKTIV und wird vom Serve-Skript gestoppt"},
+    "note": {"en": "Note: {note}", "de": "Hinweis: {note}"},
+    "gpu-warn": {
+        "en": ("GPU usage currently {vp}% (>= {pct}%) — gufo uses GTT (shared RAM); "
+               "RAM availability is decisive, but it is tight."),
+        "de": ("GPU-Auslastung aktuell {vp}% (>= {pct}%) — gufo nutzt GTT (geteiltes RAM); "
+               "massgebend ist die RAM-Verfuegbarkeit, aber die Lage ist knapp.")},
+    "vram-err": {"en": "VRAM measurement: {err}", "de": "VRAM-Messung: {err}"},
+    "mem-fail": {
+        "en": ("RAM measurement failed (/proc/meminfo) — headroom check skipped; "
+               "the load attempt may still fail."),
+        "de": ("RAM-Messung fehlgeschlagen (/proc/meminfo) — Headroom-Check uebersprungen; "
+               "der Ladeversuch koennte trotzdem fehlschlagen.")},
+    "headroom-phys": {
+        "en": ("Model resident estimate {res} GiB exceeds the physically usable RAM limit "
+               "{ceiling} GiB (MemTotal {total} GiB − reserve {reserve} GiB) — a load would be pointless"),
+        "de": ("Modell-Resident-Schätzung {res} GiB übersteigt die physikalisch nutzbare "
+               "RAM-Grenze {ceiling} GiB (MemTotal {total} GiB − Reserve {reserve} GiB) — "
+               "ein Load wäre sinnlos")},
+    "headroom-note": {
+        "en": ("Note: {res} GiB × {factor} + {reserve} GiB exceeds what is physically possible; "
+               "checked against the limit {ceiling} GiB (gufo spreads weights over GTT; "
+               "MemAvailable at start is decisive)."),
+        "de": ("Hinweis: {res} GiB × {factor} + {reserve} GiB übersteigt das physikalisch "
+               "Mögliche; geprüft wird der Grenzwert {ceiling} GiB (gufo verteilt Gewichte über GTT; "
+               "maßgebend ist MemAvailable beim Start).")},
+    "headroom-line": {
+        "en": ("RAM available {avail} GiB | model resident estimate {res} GiB ({meas}) | "
+               "required ~{req} GiB"),
+        "de": ("RAM verfuegbar {avail} GiB | Modell-Resident-Schaetzung {res} GiB "
+               "({meas}) | erforderlich ~{req} GiB")},
+    "meas-measured": {"en": "measured", "de": "gemessen"},
+    "meas-estimated": {"en": "estimated", "de": "geschaetzt"},
+    "hint-unload": {
+        "en": "Tip: unload active units first (Service card, with confirmation), then load again.",
+        "de": "Tipp: zuerst aktive Units entladen (Service-Karte, mit Bestätigung), dann erneut laden."},
+    "hint-empty": {
+        "en": ("Note: nothing else is loaded right now — the model does not fit even on an "
+               "empty stack (~{req} GiB required vs {avail} GiB free). Free RAM on other "
+               "processes or choose a smaller model; the app does not force a load with OOM risk."),
+        "de": ("Hinweis: Es ist gerade nichts anderes geladen — das Modell passt selbst auf "
+               "leeren Stack nicht (~{req} GiB erforderlich vs {avail} GiB frei). Erst RAM bei "
+               "anderen Prozern freischaufen oder kleineres Modell waehlen; die App erzwingt "
+               "keinen Load mit OOM-Risiko.")},
+    "headroom": {"en": "RAM headroom insufficient: {line} — {hint}",
+                 "de": "RAM-Headroom unzureichend: {line} — {hint}"},
+    "headroom-ok": {"en": "{line} — OK", "de": "{line} — OK"},
+    "tight-margin": {
+        "en": ("Tight: only {margin} GiB above the requirement; large contexts (up to 256K "
+               "KV cache) could overshoot — keep an eye on RAM after the load."),
+        "de": ("Knappheit: nur {margin} GiB ueber dem Erfordernis; grosse Kontexte "
+               "(bis 256K KV-Cache) koennten das ueberschiessen — RAM nach dem "
+               "Load im Auge behalten.")},
+    "headroom-unclear": {
+        "en": ("RAM headroom unclear, conservatively rejected: model on disk {disk} GiB > "
+               "available {avail} GiB; no resident estimate in config.yaml"),
+        "de": ("RAM-Headroom unklar, konservativ abgelehnt: Modell auf Platte {disk} GiB > "
+               "verfuegbar {avail} GiB; keine Resident-Schaetzung in config.yaml")},
+    "resident-missing-warn": {
+        "en": ("No resident value in config.yaml — conservative check only "
+               "(disk {disk} GiB vs available {avail} GiB)."),
+        "de": ("Kein Resident-Wert in config.yaml — nur konservative Pruefung "
+               "(Platte {disk} GiB vs. verfuegbar {avail} GiB).")},
+    "unload-unknown": {
+        "en": "'{target}' is not a managed model — read-only units cannot be stopped",
+        "de": "'{target}' ist kein verwaltetes Modell — read-only Units koennen nicht gestoppt werden"},
+    "sum-unload-action": {
+        "en": "Action: systemctl --user stop {unit} (only this unit)",
+        "de": "Aktion: systemctl --user stop {unit} (nur diese Unit)"},
+    "noop-not-running": {"en": "No-op: unit not running.", "de": "No-op: Unit laeuft nicht."},
+    "label-model": {"en": "Model {target}", "de": "Modell {target}"},
+    "models-list-fail": {"en": "gufo model list failed: {err}",
+                          "de": "gufo model list fehlgeschlagen: {err}"},
+    "unknown-model": {
+        "en": ("'{target}' not in 'gufo model list' — only IDs from this discoverable list "
+               "are allowed install targets"),
+        "de": ("'{target}' nicht in 'gufo model list' — nur IDs aus dieser discoverbaren "
+               "Liste sind erlaubte Install-Ziele")},
+    "noop-installed": {"en": "No-op: {target} is already installed ({status}).",
+                        "de": "No-op: {target} ist bereits installiert ({status})."},
+    "sum-inst-id": {"en": "ID: {id} ({size}, extension {ext})",
+                    "de": "ID: {id} ({size}, Extension {ext})"},
+    "sum-inst-cmd": {
+        "en": "Command: gufo model install {target}  (downloads from Hugging Face)",
+        "de": "Kommando: gufo model install {target}  (Laedt von Hugging Face)"},
+    "sum-inst-target": {"en": "Target: {dir}/{target}", "de": "Ziel: {dir}/{target}"},
+    "sum-inst-desc": {"en": "Description: {desc}", "de": "Beschreibung: {desc}"},
+    "net-warn": {
+        "en": "Network download + disk usage; undo via 'gufo model remove <ID>'.",
+        "de": "Netzwerk-Download + Plattenverbrauch; rueckgaengig via 'gufo model remove <ID>'."},
+    "label-update": {"en": "gufo update to {tag}", "de": "gufo-Update auf {tag}"},
+    "bad-target": {
+        "en": ("Unknown release tag '{target}' — allowed: 'latest' or a tag from the "
+               "GitHub release list"),
+        "de": ("Unbekannter Release-Tag '{target}' — erlaubt sind 'latest' oder ein Tag aus "
+               "der GitHub-Release-Liste")},
+    "releases-fail": {"en": "GitHub releases unreachable: {err}",
+                       "de": "GitHub-Releases nicht erreichbar: {err}"},
+    "no-tag": {"en": "No release tag determinable", "de": "Kein Release-Tag ermittelbar"},
+    "sum-installed": {
+        "en": "Installed (checkout version.txt / state dirs): {list}",
+        "de": "Installiert (Checkout version.txt / State-Verzeichnisse): {list}"},
+    "sum-latest": {"en": "Latest release: {tag} ({date})", "de": "Neuestes Release: {tag} ({date})"},
+    "steps-header": {"en": "Steps:", "de": "Schritte:"},
+    "step-verify": {"en": "  5. Verification: {path}/bin/gufo --version",
+                    "de": "  5. Verifikation: {path}/bin/gufo --version"},
+    "dirty": {
+        "en": ("Checkout {path} has local changes (git status not empty) — checkout would "
+               "endanger them; resolve manually first"),
+        "de": ("Checkout {path} hat lokale Aenderungen (git status nicht leer) — Checkout "
+               "wuerde sie gefaehrden; erst manuell klaeren")},
+    "nix-missing": {
+        "en": ("nix not found: neither in PATH nor /nix/var/nix/profiles/default/bin/nix "
+               "nor ~/.nix-profile/bin/nix"),
+        "de": ("nix nicht gefunden: weder im PATH noch /nix/var/nix/profiles/default/bin/nix "
+               "noch ~/.nix-profile/bin/nix")},
+    "upd-warn-1": {
+        "en": "nix build may take minutes to hours depending on Cachix hits (job log follows live).",
+        "de": "nix build kann je nach Cachix-Treffer Minuten bis Stunden dauern (Job-Log folgt live)."},
+    "upd-warn-2": {
+        "en": ("Existing units keep running with the CURRENT binary — restart units that should "
+               "run the new version manually afterwards."),
+        "de": ("Bestehende Units laufen mit der BISHERIGEN Binaer weiter — Units, die auf die "
+               "neue Version sollen, danach manuell neu starten.")},
+    "upd-warn-3": {
+        "en": "Extensions are built per gufo version; after the update maybe 'gufo extension update'.",
+        "de": "Extensions sind pro gufo-Version gebaut; nach dem Update ggf. 'gufo extension update'."},
+    "upd-warn-4": {
+        "en": "No automatic rollback — the old state path stays under ~/.local/state/gufo-<old>.",
+        "de": "Kein automatischer Rollback — alter State-Pfad bleibt unter ~/.local/state/gufo-<alt>."},
+    "label-ext": {"en": "Extension {target}", "de": "Extension {target}"},
+    "ext-list-fail": {"en": "gufo extension list failed: {err}",
+                       "de": "gufo extension list fehlgeschlagen: {err}"},
+    "unknown-ext-update": {
+        "en": ("'{target}' is not an installed extension — only "
+               "'gufo extension update <installed>' is allowed"),
+        "de": ("'{target}' ist keine installierte Extension — nur "
+               "'gufo extension update <installierte>' ist erlaubt")},
+    "ext-upd-build": {
+        "en": "Builds the extension module against the installed gufo version (Rust compile, minutes possible).",
+        "de": "Baut das Extensions-Modul gegen die installierte gufo-Version (Rust-Compile, Minuten moeglich)."},
+    "sum-target-bin": {"en": "Target binary: {bin} ({ver})", "de": "Ziel-Binary: {bin} ({ver})"},
+    "ext-inst-warn-1": {
+        "en": ("Builds the extension module against the target binary (compile; minutes to "
+               "hours possible)."),
+        "de": ("Baut das Extensions-Modul gegen das Ziel-Binary (Compile; Minuten bis Stunden "
+               "moeglich).")},
+    "ext-inst-warn-2": {
+        "en": ("Writes ~/.local/share/gufo/extensions/installed.json; all gufo commands of "
+               "this binary load the extension afterwards. Units with other binaries stay untouched."),
+        "de": ("Schreibt ~/.local/share/gufo/extensions/installed.json; alle gufo-Kommandos "
+               "dieses Binaries laden die Extension danach. Units mit anderen Binaries bleiben "
+               "unberuehrt.")},
+    "ext-inst-warn-3": {
+        "en": "Undo via '{bin} extension remove {target}' or gufo extension remove.",
+        "de": "Rueckgaengig via '{bin} extension remove {target}' bzw. gufo extension remove."},
+    "ext-incompatible": {
+        "en": ("Registry reports for {target}: {note} — no approved release matches the gufo "
+               "API of the target binary; an install would fail"),
+        "de": ("Registry meldet fuer {target}: {note} — kein freigegebener Release passt zur "
+               "gufo-API des Ziel-Binaries; ein Install wuerde scheitern")},
+    "noop-ext-installed": {
+        "en": "No-op: {target} is already installed ({ver}).",
+        "de": "No-op: {target} ist bereits installiert ({ver})."},
+    "unknown-ext-install": {
+        "en": ("'{target}' not in 'gufo extension list' — only these names are allowed "
+               "install targets"),
+        "de": ("'{target}' nicht in 'gufo extension list' — nur diese Namen sind erlaubte "
+               "Install-Ziele")},
+    "unknown-action": {"en": "Unknown action '{action}'", "de": "Unbekannte Aktion '{action}'"},
+    "mon-failed": {
+        "en": ("failed: unit {unit} is failed ({sub}). Journal: journalctl --user -u {unit} -n 50 "
+               "| serve log: {log}"),
+        "de": ("failed: Unit {unit} ist failed ({sub}). Journal: journalctl --user -u {unit} "
+               "-n 50 | Serve-Log: {log}")},
+    "mon-weak": {
+        "en": ("ready-weak: unit active and port listening, /health responds {code} (4xx). "
+               "Service is serving; health check unclear. Log: {log}"),
+        "de": ("ready-weak: Unit aktiv und Port lauscht, /health antwortet {code} (4xx). "
+               "Service hoert; Health-Check unklar. Log: {log}")},
+    "mon-timeout": {
+        "en": ("timeout: not ready after {t}s (last state {last}, /health {hc}). "
+               "Serve log: {log}"),
+        "de": ("timeout: nach {t}s nicht bereit (letzter Zustand {last}, /health {hc}). "
+               "Serve-Log: {log}")},
+    "job-script-fail": {
+        "en": "Serve script failed (rc={rc}) — output in job log",
+        "de": "Serve-Skript fehlgeschlagen (rc={rc}) — Ausgabe im Job-Log"},
+    "job-sd-run-fail": {
+        "en": "systemd-run failed (rc={rc}) — job log",
+        "de": "systemd-run fehlgeschlagen (rc={rc}) — Job-Log"},
+    "job-unload-noop": {
+        "en": "No-op: unit was already inactive/not loaded — nothing stopped.",
+        "de": "No-op: Unit war bereits nicht aktiv/geladen — nichts gestoppt."},
+    "job-stop-fail": {
+        "en": "systemctl stop failed (rc={rc}): {out}",
+        "de": "systemctl stop fehlgeschlagen (rc={rc}): {out}"},
+    "job-port-still": {
+        "en": "Unit inactive, but port {port} still occupied — check manually: ss -tlnp",
+        "de": "Unit inaktiv, aber Port {port} noch belegt — manuell pruefen: ss -tlnp"},
+    "job-model-inst-fail": {
+        "en": "gufo model install failed (rc={rc}) — job log",
+        "de": "gufo model install fehlgeschlagen (rc={rc}) — Job-Log"},
+    "job-upd-step-fail": {
+        "en": ("Update step failed — job log shows the failing step. Checkout may sit on the "
+               "new tag; revert with 'git -C ~/work/gufo checkout main'."),
+        "de": ("Update-Schritt fehlgeschlagen — Job-Log zeigt den fehlerhaften Schritt. "
+               "Checkout steht ggf. auf dem neuen Tag; zurueck mit "
+               "'git -C ~/work/gufo checkout main'.")},
+    "job-upd-warn": {
+        "en": ("Units keep running with the old binary — restart affected units. "
+               "Extensions maybe 'gufo extension update'."),
+        "de": ("Units laufen mit alter Binaer weiter — betroffene Units neu starten. "
+               "Extensions ggf. 'gufo extension update'.")},
+    "job-ext-upd-fail": {
+        "en": "gufo extension update {target} failed (rc={rc}) — job log",
+        "de": "gufo extension update {target} fehlgeschlagen (rc={rc}) — Job-Log"},
+    "job-sdk-missing": {
+        "en": "No extension SDK found (gufo-<ver>-sdk/lib/gufo/sdk)",
+        "de": "Kein Extension-SDK gefunden (gufo-<ver>-sdk/lib/gufo/sdk)"},
+    "job-ext-no-row": {
+        "en": "rc=0, but 'extension list' shows no [installed] line — check job log",
+        "de": "rc=0, aber 'extension list' zeigt keine [installed]-Zeile — Job-Log pruefen"},
+    "job-ext-inst-fail": {
+        "en": "gufo extension install {target} failed (rc={rc})",
+        "de": "gufo extension install {target} fehlgeschlagen (rc={rc})"},
+    "compiler-prefix": {"en": " — Compiler: ", "de": " — Compiler: "},
+    "job-log-suffix": {"en": " — job log", "de": " — Job-Log"},
+    "job-unknown-action": {"en": "Internal unknown action", "de": "Interne Unbekannte-Aktion"},
+    "job-internal": {"en": "Internal error: {type}: {exc}", "de": "Interner Fehler: {type}: {exc}"},
+    "http-confirm-missing": {
+        "en": "confirm=true missing — actions require explicit confirmation",
+        "de": "confirm=true fehlt — Aktionen erfordern explizite Bestaetigung"},
+    "http-json-bad": {"en": "Invalid JSON body", "de": "Ungueltiger JSON-Body"},
+    "http-host": {"en": "Host/Origin not allowed (127.0.0.1/localhost only)",
+                  "de": "Host/Origin nicht erlaubt (nur 127.0.0.1/localhost)"},
+    "http-ct": {"en": "Content-Type must be application/json",
+                "de": "Content-Type muss application/json sein"},
+    "http-path": {"en": "Unknown path", "de": "Unbekannter Pfad"},
+    "http-job": {"en": "Job unknown", "de": "Job unbekannt"},
+    "sum-cmd-line": {"en": "Command: {cmd}", "de": "Kommando: {cmd}"},
+    "sum-desc": {"en": "Description: {desc}", "de": "Beschreibung: {desc}"},
+    "job-busy": {"en": "A job {job} is already running for '{target}'",
+                 "de": "Für '{target}' läuft bereits Job {job}"},
+    "step-cmd-line": {"en": "$ {cmd}   ({ts}, timeout {t}s)",
+                      "de": "$ {cmd}   ({ts}, Timeout {t}s)"},
+    "step-timeout": {"en": "[Timeout after {t}s — process killed]",
+                     "de": "[Timeout nach {t}s — Prozess getötet]"},
+    "http-log-src": {"en": "Not allowed log source: {src!r}",
+                     "de": "Nicht erlaubte Log-Quelle: {src!r}"},
+    "http-acks-missing": {"en": "Missing confirmations for: {list}",
+                          "de": "Fehlende Bestaetigungen fuer: {list}"},
+}
+
+
+def msg(code: str, lang: str = "en", **kw) -> str:
+    """Uebersetzte Meldung; Fallback EN, dann Code."""
+    ent = MSG.get(code) or {}
+    s = ent.get(lang) or ent.get("en") or code
+    if kw:
+        try:
+            s = s.format(**kw)
+        except (KeyError, IndexError):
+            pass
+    return s
+
+
+# --------------------------------------------------------------------------- #
+# Config / Logging
+# --------------------------------------------------------------------------- #
+
+def load_config() -> dict:
+    raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    def exp(p):
+        return os.path.expanduser(p) if isinstance(p, str) else p
+    for sec in ("gufo", "update"):
+        if sec in raw and isinstance(raw[sec], dict):
+            for k, v in raw[sec].items():
+                raw[sec][k] = exp(v)
+    for lst in ("managed", "readonly"):
+        for entry in raw.get(lst, []):
+            for k in ("script", "bin", "model_path", "log"):
+                if k in entry:
+                    entry[k] = exp(entry[k])
+            if "args" in entry:
+                entry["args"] = [exp(a) for a in entry["args"]]
+    if "log_file" in raw.get("app", {}):
+        raw["app"]["log_file"] = exp(raw["app"]["log_file"])
+    return raw
+
+
+CFG = load_config()
+APP_PORT = int(CFG["app"]["port"])
+APP_HOST = CFG["app"].get("host", "127.0.0.1")
+RES = CFG.get("resources", {})
+HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
+RESERVE_GIB = float(RES.get("reserve_gib", 8))
+VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+
+LOG_LOCK = threading.Lock()
+ERRORS_LOCK = threading.Lock()
+ERRORS: deque = deque(maxlen=30)
+
+
+def now_ts() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log(level: str, msg: str) -> None:
+    line = f"{now_ts()} | {level} | {msg}"
+    with LOG_LOCK:
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+    print(line, flush=True)
+    if level == "ERROR":
+        with ERRORS_LOCK:
+            ERRORS.append({"ts": now_ts(), "msg": msg[:300]})
+
+
+def note_error(msg: str) -> None:
+    log("ERROR", msg)
+
+
+# --------------------------------------------------------------------------- #
+# Subprocess / System-Helfer
+# --------------------------------------------------------------------------- #
+
+def run(cmd: list, timeout: int = 30, cwd: str | None = None,
+        env: dict | None = None) -> tuple:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           cwd=cwd, env=env)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Timeout nach {timeout}s: {' '.join(cmd[:4])}"
+    except FileNotFoundError as e:
+        return 127, "", str(e)
+    except OSError as e:
+        return 1, "", str(e)
+
+
+def sysctl(*args: str, timeout: int = 20) -> tuple:
+    return run(["systemctl", "--user", *args], timeout=timeout)
+
+
+def unit_state(unit: str) -> dict:
+    rc, out, err = sysctl("show", unit,
+                           "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+                           "-p", "Description", "-p", "MainPID",
+                           "-p", "ActiveEnterTimestamp")
+    d = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            d[k] = v
+    if not d.get("LoadState"):
+        d["LoadState"] = "not-found" if rc != 0 else ""
+        d.setdefault("ActiveState", "unknown")
+    return d
+
+
+def list_units_gufo() -> list:
+    """All loaded/managed gufo*/hermes* units (discovery, read-only)."""
+    _, out, _ = sysctl("list-units", "--all", "--no-pager", timeout=20)
+    _, out2, _ = sysctl("list-unit-files", "--no-pager", timeout=20)
+    found: dict = {}
+    for text in (out, out2):
+        for line in text.splitlines():
+            line = line.lstrip("●✗* ").strip()
+            if not line or line.startswith(("UNIT", "To show", "N loaded", "N listed")):
+                continue
+            parts = re.split(r"\s{2,}", line)
+            if not parts or not UNIT_RE.match(parts[0]):
+                continue
+            name = parts[0]
+            if not re.match(r"^(gufo|hermes)", name):
+                continue
+            e = found.setdefault(name, {"unit": name})
+            if len(parts) >= 5:  # list-units: LOAD ACTIVE SUB DESC
+                e.update(load=parts[1], active=parts[2], sub=parts[3], desc=parts[4])
+            elif len(parts) >= 2:  # list-unit-files: STATE ...
+                e.setdefault("state_file", parts[1])
+    return sorted(found.values(), key=lambda x: x["unit"])
+
+
+def mem_info() -> dict | None:
+    d: dict = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition(":")
+            m = re.match(r"(\d+)", v.strip())
+            if m:
+                d[k.strip()] = int(m.group(1))  # kB
+    except OSError as e:
+        note_error(f"/proc/meminfo unreadable: {e}")
+        return None
+    gib = lambda kb: round(kb / 1048576, 1)  # noqa: E731
+    total, avail = d.get("MemTotal", 0), d.get("MemAvailable", 0)
+    st, sf = d.get("SwapTotal", 0), d.get("SwapFree", 0)
+    return {"mem_total_gib": gib(total), "mem_available_gib": gib(avail),
+            "swap_total_gib": gib(st), "swap_used_gib": gib(st - sf)}
+
+
+def vram_pct() -> tuple:
+    rc, out, err = run(["rocm-smi", "--showmemuse"], timeout=15)
+    if rc != 0:
+        return None, (err or out or "rocm-smi failed").strip()[:200]
+    m = re.search(r"VRAM%\):\s*(\d+)", out)
+    if not m:
+        return None, "rocm-smi: VRAM % line not found"
+    return int(m.group(1)), None
+
+
+def port_map() -> tuple:
+    rc, out, err = run(["ss", "-tlnp"], timeout=10)
+    if rc != 0:
+        return {}, (err or out).strip()[:200]
+    ports: dict = {}
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local = parts[3]
+        port_s = local.rsplit(":", 1)[-1]
+        if not port_s.isdigit():
+            continue
+        m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
+        ports[int(port_s)] = {
+            "pid": int(m.group(2)) if m else None,
+            "proc": m.group(1) if m else None,
+            "addr": local,
+        }
+    return ports, None
+
+
+def health_probe(port: int, timeout: float = 3.0) -> tuple:
+    url = f"http://127.0.0.1:{port}/health"
+    try:
+        with urlopen(url, timeout=timeout) as r:
+            return r.status, None
+    except HTTPError as e:
+        return e.code, None
+    except (URLError, OSError, TimeoutError) as e:
+        return None, str(e)[:120]
+
+
+def port_listening(port: int) -> bool:
+    return port in port_map()[0]
+
+
+def proc_rss_gib(pid) -> float | None:
+    if not pid:
+        return None
+    rc, out, _ = run(["ps", "-o", "rss=", "-p", str(pid)], timeout=5)
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return round(int(out.strip()) / 1048576, 1)
+    except ValueError:
+        return None
+
+
+def proc_exe(pid) -> str | None:
+    if not pid:
+        return None
+    try:
+        return os.path.realpath(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+
+
+def semver(tag: str) -> tuple:
+    m = VER_RE.search(tag or "")
+    if not m:
+        return (0, 0, 0)
+    g = m.groups()
+    return (int(g[0]), int(g[1]), int(g[2] or 0))
+
+
+# --------------------------------------------------------------------------- #
+# Kollektoren (gufo-CLI, GitHub, Disk) — gecacht
+# --------------------------------------------------------------------------- #
+
+CACHE_LOCK = threading.Lock()
+_CACHE: dict = {}
+_REFRESHING: set = set()
+
+
+def _cache_get(key: str):
+    with CACHE_LOCK:
+        return _CACHE.get(key)
+
+
+def cached(key: str, ttl: float, fn):
+    """Liefert (daten, loading). Veraltet -> async Refresh + Stale-Daten nutzen."""
+    e = _cache_get(key)
+    if e and time.time() - e[0] < ttl:
+        return e[1], False
+    with CACHE_LOCK:
+        if key in _REFRESHING:
+            return (e[1] if e else None), True
+        _REFRESHING.add(key)
+
+    def runner():
+        try:
+            data = fn()
+            with CACHE_LOCK:
+                _CACHE[key] = (time.time(), data)
+        except Exception as exc:  # noqa: BLE001 — report honestly, do not swallow
+            note_error(f"{key}: {type(exc).__name__}: {exc}")
+            with CACHE_LOCK:
+                _CACHE[key] = (time.time(), {"error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            with CACHE_LOCK:
+                _REFRESHING.discard(key)
+
+    threading.Thread(target=runner, daemon=True, name=f"cache-{key}").start()
+    return (e[1] if e else None), True
+
+
+def collect_models_gufo() -> dict:
+    binp = CFG["gufo"]["bin_release"]
+    rc, out, err = run([binp, "model", "list"], timeout=120)
+    rows = []
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("Models (", "Warning:", "Any loom", "https://")):
+            continue
+        parts = re.split(r"\s{2,}", s)
+        if parts[0] == "ID" or len(parts) < 4:
+            continue
+        rows.append({"id": parts[0], "extension": parts[1], "size": parts[2],
+                     "status": parts[3], "desc": parts[4] if len(parts) > 4 else ""})
+    if rc != 0 and not rows:
+        return {"rows": [], "loaded_at": now_ts(),
+                "error": (err or out).strip()[:300] or f"rc={rc}"}
+    return {"rows": rows, "loaded_at": now_ts(), "error": None}
+
+
+def _parse_ext_list(out: str) -> list:
+    rows = []
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("Extensions (", "Warning:")):
+            continue
+        parts = re.split(r"\s{2,}", s)
+        head = parts[0].split()
+        name, version = head[0], None
+        if len(head) >= 2 and VER_RE.match(head[1]):
+            version = head[1]
+        rest = parts[1:]
+        note, desc = "", ""
+        if rest and rest[0].startswith("["):
+            note = rest[0]
+            desc = " ".join(rest[1:])
+        else:
+            desc = " ".join(rest)
+        rows.append({"name": name, "version": version, "note": note, "desc": desc})
+    return rows
+
+
+def _script_bins() -> list:
+    """GUFO_BIN from the serve scripts of the managed units: extensions are
+    binary-relative, built-ins differ per build binary."""
+    out, seen = [], set()
+    for e in CFG.get("managed", []):
+        sp = e.get("script")
+        if not sp:
+            continue
+        try:
+            txt = Path(sp).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r'GUFO_BIN="([^"]+)"', txt):
+            b = Path(m.group(1)).expanduser()
+            if not (b.is_file() and os.access(b, os.X_OK)):
+                continue
+            rp = str(b.resolve())
+            if rp not in seen:
+                seen.add(rp)
+                out.append(rp)
+    return out
+
+
+def collect_extensions() -> dict:
+    """gufo extension list is binary-relative: e.g. kolibri1 is built-in in
+    the build/kolibri build, but only registry-available in the 0.40.0
+    release. Merge across all relevant binaries (release + script GUFO_Bins +
+    collect_versions); priority installed > built-in > registry.
+    installed = only [installed] lines (ground truth: installed.json)."""
+    bins = [CFG["gufo"]["bin_release"]] + _script_bins()
+    for b in (collect_versions_cached() or {}).get("binaries", []):
+        if b["path"] not in bins:
+            bins.append(b["path"])
+    bins = bins[:12]
+    merged: dict = {}
+    errors = []
+    for binp in bins:
+        rc, out, err = run([binp, "extension", "list"], timeout=60)
+        rows = _parse_ext_list(out)
+        if rc != 0 and not rows:
+            errors.append(f"{Path(binp).name}: {(err or out).strip()[:100] or 'rc=' + str(rc)}")
+            continue
+        for r in rows:
+            e = merged.setdefault(r["name"], {"desc": r["desc"], "installed": False,
+                                               "builtin": False, "needs_update": False,
+                                               "incompat": False, "inst_ver": None,
+                                               "bin_ver": None, "reg_ver": None,
+                                               "newer": None, "note": ""})
+            note, ver = r["note"], r["version"]
+            if note.startswith("[installed"):
+                e["installed"] = True
+                e["inst_ver"] = ver or e["inst_ver"]
+                e["needs_update"] = "needs update" in note
+                e["note"] = note
+            elif note.startswith("[built-in"):
+                e["builtin"] = True
+                e["bin_ver"] = ver or e["bin_ver"]
+                m = re.search(r";\s*([0-9][0-9.]*)\s+available", note)
+                if m:
+                    e["newer"] = m.group(1)
+                e["note"] = note
+            elif note.startswith("[no reviewed"):
+                e["incompat"] = True
+                e["note"] = e["note"] or note
+            elif ver and not e["installed"] and not e["builtin"]:
+                if e["reg_ver"] is None or semver(ver) > semver(e["reg_ver"]):
+                    e["reg_ver"] = ver
+    rows = []
+    for name, e in merged.items():
+        ver = e["inst_ver"] or e["bin_ver"] or e["reg_ver"]
+        incompat = e["incompat"] and not e["installed"] and not e["builtin"]
+        rows.append({
+            "name": name, "desc": e["desc"], "version": ver,
+            "installed": e["installed"], "builtin": e["builtin"],
+            "needs_update": e["installed"] and e["needs_update"],
+            "newer": e["newer"] if (e["installed"] or e["builtin"]) else None,
+            "incompatible": incompat,
+            "available": (ver is not None and not e["installed"] and not e["builtin"]
+                          and not incompat),
+            "note": e["note"],
+        })
+    rows.sort(key=lambda r: r["name"])
+    if not rows and errors:
+        return {"rows": [], "loaded_at": now_ts(), "error": "; ".join(errors)[:300]}
+    return {"rows": rows, "loaded_at": now_ts(),
+            "error": "; ".join(errors)[:200] or None}
+
+
+def nix_path() -> str | None:
+    """nix is installed on M1 but not in the PATH of the systemd user units
+    (gufo-control has Environment= empty). Candidates in order: PATH,
+    default profile, ~/.nix-profile."""
+    p = shutil.which("nix")
+    if p:
+        return p
+    for cand in (Path("/nix/var/nix/profiles/default/bin/nix"),
+                 Path.home() / ".nix-profile/bin/nix"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def gufo_sdk_dir() -> str | None:
+    """GUFO_SDK_DIR zeigt laut gufo-Doku/.devops-nix auf <sdk-prefix>/lib/gufo/sdk.
+    Kandidaten: config gufo.sdk_dir, State-Symlink gufo-<ver>-sdk, /nix-store-Glob.
+    ver kommt aus dem bin_release-Verzeichnisnamen."""
+    cfgp = CFG["gufo"].get("sdk_dir")
+    if cfgp and Path(cfgp).expanduser().is_dir():
+        return str(Path(cfgp).expanduser())
+    m = re.search(r"gufo-(\d+\.\d+\.\d+)", CFG["gufo"]["bin_release"])
+    ver = m.group(1) if m else None
+    if ver:
+        p = Path(CFG["gufo"]["state_dir"]) / f"gufo-{ver}-sdk" / "lib" / "gufo" / "sdk"
+        if p.is_dir():
+            return str(p)
+        for p in sorted(Path("/nix/store").glob(f"*gufo-{ver}-sdk*/lib/gufo/sdk")):
+            if p.is_dir():
+                return str(p)
+    return None
+
+
+def collect_versions() -> dict:
+    state_dir = Path(CFG["gufo"]["state_dir"])
+    checkout = Path(CFG["gufo"]["checkout"])
+    cands: dict = {}
+    for p in sorted(state_dir.glob("gufo-*/bin/gufo")):
+        cands.setdefault(os.path.realpath(p), str(p))
+    bdir = checkout / "build"
+    if bdir.is_dir():
+        for p in sorted(bdir.glob("*/gufo")):
+            cands.setdefault(os.path.realpath(p), str(p))
+    res = checkout / "result" / "bin" / "gufo"
+    if res.exists():
+        cands.setdefault(os.path.realpath(res), str(res))
+    bins = []
+    for rp, p in sorted(cands.items()):
+        rc, out, err = run([p, "--version"], timeout=15)
+        txt = (out or err).strip().splitlines()
+        raw = txt[0][:100] if txt else None
+        vm = re.search(r"gufo-(\d+\.\d+\.\d+)", str(p))
+        short = raw.replace("gufo version development", "dev").strip() if raw else None
+        label = raw if (vm and vm.group(1) in raw) else ((vm.group(1) + " · ") if vm else "") + (short or "kein Version-Output")
+        bins.append({"path": p, "realpath": rp, "version": raw,
+                     "ver_label": label, "rc": rc})
+    info = {"path": str(checkout), "exists": checkout.is_dir()}
+    if info["exists"]:
+        vt = checkout / "version.txt"
+        info["version_txt"] = vt.read_text(encoding="utf-8").strip() if vt.exists() else None
+        rc, out, _ = run(["git", "-C", str(checkout), "rev-parse", "--short", "HEAD"], timeout=10)
+        info["head"] = out.strip() if rc == 0 else None
+        rc, out, _ = run(["git", "-C", str(checkout), "branch", "--show-current"], timeout=10)
+        info["branch"] = out.strip() or None
+        rc, out, _ = run(["git", "-C", str(checkout), "status", "--porcelain"], timeout=15)
+        info["dirty"] = bool(out.strip()) if rc == 0 else None
+        rc, out, _ = run(["git", "-C", str(checkout), "remote", "get-url", "origin"], timeout=10)
+        info["remote"] = out.strip() if rc == 0 else None
+    return {"binaries": bins, "checkout": info, "scanned_at": now_ts()}
+
+
+def collect_releases() -> dict:
+    api = CFG["gufo"]["releases_api"]
+    req = Request(api + "?per_page=5", headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "gufo-control"})
+    try:
+        with urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except (URLError, HTTPError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        return {"error": f"{type(e).__name__}: {e}"[:200], "releases": []}
+    rel = []
+    for item in data if isinstance(data, list) else []:
+        rel.append({"tag": item.get("tag_name"),
+                    "date": (item.get("published_at") or "")[:10],
+                    "url": item.get("html_url"),
+                    "excerpt": (item.get("body") or "")[:1600]})
+    return {"error": None, "releases": rel, "fetched_at": now_ts()}
+
+
+def scan_disk() -> dict:
+    rows = []
+    roots = [CFG["gufo"].get("manual_models_dir"), CFG["gufo"]["models_dir"],
+             CFG["gufo"].get("flux_models_dir")]
+    for root in roots:
+        if not root:
+            continue
+        p = Path(root)
+        if not p.is_dir():
+            continue
+        for child in sorted(p.iterdir()):
+            if child.name.startswith("."):
+                continue
+            if child.is_dir():
+                rc, out, _ = run(["du", "-sb", str(child)], timeout=180)
+                gib = None
+                if rc == 0 and out.split():
+                    try:
+                        gib = round(int(out.split()[0]) / 2**30, 1)
+                    except ValueError:
+                        pass
+                rows.append({"path": str(child), "gib": gib, "kind": "dir"})
+            elif child.is_file():
+                rows.append({"path": str(child),
+                             "gib": round(child.stat().st_size / 2**30, 1), "kind": "file"})
+    return {"rows": rows, "scanned_at": now_ts()}
+
+
+# --------------------------------------------------------------------------- #
+# Health-Prober (Hintergrund)
+# --------------------------------------------------------------------------- #
+
+HEALTH_LOCK = threading.Lock()
+HEALTH: dict = {}
+LAST_UNITS: list = []
+
+
+def _parse_ts(ts: str) -> float:
+    try:
+        return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return 0.0
+
+
+def health_prober() -> None:
+    while True:
+        try:
+            with HEALTH_LOCK:
+                targets = [(u["unit"], u.get("port")) for u in LAST_UNITS
+                           if u.get("active") == "active" and u.get("port")]
+            for unit, port in targets:
+                code, err = health_probe(int(port))
+                with HEALTH_LOCK:
+                    HEALTH[unit] = {"ts": now_ts(), "code": code, "err": err}
+        except Exception as exc:  # noqa: BLE001
+            note_error(f"health-prober: {exc}")
+        time.sleep(15)
+
+
+# --------------------------------------------------------------------------- #
+# Preflight (dry-run) — identical logic for /api/dryrun and /api/action
+# --------------------------------------------------------------------------- #
+
+def managed_by_id(target: str) -> dict | None:
+    for e in CFG.get("managed", []):
+        if e["id"] == target:
+            return e
+    return None
+
+
+def _discovered_units() -> list:
+    return cached("discovered_units", 60, list_units_gufo)[0] or []
+
+
+def collect_versions_cached() -> dict:
+    return cached("versions", 600, collect_versions)[0] or {}
+
+
+def _headroom_check(entry: dict, mem, active_other: list | None = None, lang: str = "en") -> tuple:
+    blocking, warnings = [], []
+    if mem is None:
+        warnings.append(msg("mem-fail", lang))
+        return blocking, warnings
+    avail = mem["mem_available_gib"]
+    resident = entry.get("resident_gib")
+    est = entry.get("resident_estimated", True)
+    if resident:
+        ceiling = round(mem["mem_total_gib"] - RESERVE_GIB, 1)
+        if resident > ceiling:
+            blocking.append({"code": "headroom",
+                             "message": msg("headroom-phys", lang, res=resident, ceiling=ceiling,
+                                            total=mem["mem_total_gib"], reserve=RESERVE_GIB)})
+            return blocking, warnings
+        factor = HEADROOM_FACTOR if est else 1.0
+        required = round(resident * factor + RESERVE_GIB, 1)
+        if required > ceiling:
+            required = ceiling
+            warnings.append(msg("headroom-note", lang, res=resident, factor=HEADROOM_FACTOR,
+                                reserve=RESERVE_GIB, ceiling=ceiling))
+        line = msg("headroom-line", lang, avail=avail, res=resident,
+                   meas=msg("meas-measured" if not est else "meas-estimated", lang), req=required)
+        if avail < required:
+            hint = msg("hint-unload", lang) if active_other else msg("hint-empty", lang, req=required, avail=avail)
+            blocking.append({"code": "headroom", "message": msg("headroom", lang, line=line, hint=hint)})
+        else:
+            warnings.append(msg("headroom-ok", lang, line=line))
+            margin = round(avail - required, 1)
+            if margin < 12:
+                warnings.append(msg("tight-margin", lang, margin=margin))
+    else:
+        disk = entry.get("disk_gib")
+        if disk and disk > avail:
+            blocking.append({"code": "headroom",
+                             "message": msg("headroom-unclear", lang, disk=disk, avail=avail)})
+        else:
+            warnings.append(msg("resident-missing-warn", lang,
+                                disk=disk if disk is not None else "?", avail=avail))
+    return blocking, warnings
+
+
+def _active_stops(entry: dict, lang: str = "en") -> list:
+    """Stop-Block of the serve script: which units run right now and would be affected?"""
+    states = {u["unit"]: unit_state(u["unit"]) for u in _discovered_units()}
+    out = []
+    for u in entry.get("script_stops", []):
+        st = states.get(u, {})
+        if st.get("ActiveState") in ("active", "activating"):
+            out.append({"code": "stop-active", "ack": u, "message": msg("stop-active", lang, unit=u)})
+    return out
+
+
+def preflight(action: str, target: str, acks: list | None = None, lang: str = "en") -> dict:
+    """Returns {ok, label, summary[], warnings[], blocking[], ack_required[]}.
+    acks: stop-active targets confirmed by the client (relevant for /api/action only)."""
+    res = {"ok": False, "action": action, "target": target, "label": target,
+           "summary": [], "warnings": [], "blocking": [], "ack_required": []}
+
+    if action == "load":
+        entry = managed_by_id(target)
+        if not entry:
+            res["blocking"].append({"code": "unknown",
+                                    "message": msg("unknown-target", lang, target=target)})
+            return res
+        res["label"] = entry.get("label", target)
+        unit = entry["unit"]
+        st = unit_state(unit)
+        ports, perr = port_map()
+        if perr:
+            res["warnings"].append(msg("port-scan-partial", lang, err=perr))
+        if st.get("ActiveState") in ("active", "activating"):
+            res["ok"] = True
+            res["summary"] = [msg("noop-running", lang, unit=unit, sub=st.get("SubState"))]
+            return res
+        res["summary"] = [
+            msg("sum-unit", lang, unit=unit, load=st.get("LoadState"), active=st.get("ActiveState")),
+            msg("sum-port", lang, port=entry.get("port"), host=entry.get("host", "127.0.0.1")),
+            msg("sum-model", lang, model=entry.get("model_label", "?")),
+        ]
+        if entry.get("kind") == "script":
+            script = entry.get("script")
+            if not script or not os.access(script, os.X_OK):
+                res["blocking"].append({"code": "script",
+                                        "message": msg("script-missing", lang, script=script)})
+            res["summary"].append(msg("sum-script", lang, script=script,
+                                      env=(f" (env {entry['env']})" if entry.get("env") else "")))
+        else:
+            binp = entry.get("bin")
+            if not binp or not os.access(binp, os.X_OK):
+                res["blocking"].append({"code": "bin",
+                                        "message": msg("bin-missing", lang, bin=binp)})
+            res["summary"].append(msg("sum-cmd", lang, unit=Path(unit).stem, bin=entry.get("bin"),
+                                      args=" ".join(entry.get("args", []))))
+            if entry.get("model_install_id"):
+                ml = (cached("models", 300, collect_models_gufo)[0] or {}).get("rows", [])
+                row = next((r for r in ml if r["id"] == entry["model_install_id"]), None)
+                if row and "installed" not in row["status"]:
+                    res["blocking"].append({"code": "model-missing",
+                                            "message": msg("model-missing", lang,
+                                                            id=entry["model_install_id"], status=row["status"])})
+        entry_eff = entry
+        mp = entry.get("model_path")
+        if mp:
+            if not Path(mp).exists():
+                res["blocking"].append({"code": "model", "message": msg("model-path-missing", lang, path=mp)})
+            else:
+                res["summary"].append(msg("sum-modelpath", lang, path=mp))
+                dk = (cached("disk", 600, scan_disk)[0] or {}).get("rows", [])
+                match = next((r for r in dk if r.get("path") == mp), None)
+                if match is None and Path(mp).is_dir():
+                    match = next((r for r in dk if str(r.get("path", "")).startswith(mp + "/")), None)
+                if match and match.get("gib") is not None:
+                    entry_eff = dict(entry, disk_gib=match["gib"])
+                    if match["gib"] < 0.5 and Path(mp).is_dir():
+                        res["warnings"].append(msg("dir-nearly-empty", lang, gib=match["gib"]))
+        pm = ports.get(int(entry.get("port", -1)))
+        if pm and pm.get("pid"):
+            res["blocking"].append({"code": "port",
+                                    "message": msg("port-busy", lang, port=entry["port"], pid=pm["pid"],
+                                                   proc=pm.get("proc"))})
+        for b in _active_stops(entry, lang):
+            res["blocking"].append(b)
+            res["ack_required"].append(b["ack"])
+        for s in entry.get("side_effects", []):
+            res["warnings"].append(s)
+        if entry.get("note"):
+            res["warnings"].append(msg("note", lang, note=entry["note"]))
+        active_other = [m["unit"] for m in CFG.get("managed", [])
+                        if m.get("unit") and m["unit"] != entry.get("unit")
+                        and unit_state(m["unit"]).get("ActiveState") in ("active", "activating")]
+        hb, hw = _headroom_check(entry_eff, mem_info(), active_other, lang)
+        res["blocking"] += hb
+        res["warnings"] += hw
+        vp, verr = vram_pct()
+        if vp is not None and vp >= VRAM_WARN_PCT:
+            res["warnings"].append(msg("gpu-warn", lang, vp=vp, pct=VRAM_WARN_PCT))
+        if verr:
+            res["warnings"].append(msg("vram-err", lang, err=verr))
+        res["ok"] = not res["blocking"]
+        return res
+
+    if action == "unload":
+        entry = managed_by_id(target)
+        if not entry:
+            res["blocking"].append({"code": "unknown",
+                                    "message": msg("unload-unknown", lang, target=target)})
+            return res
+        unit = entry["unit"]
+        st = unit_state(unit)
+        res["label"] = entry.get("label", target)
+        res["summary"] = [msg("sum-unit", lang, unit=unit, load=st.get("LoadState"),
+                              active=st.get("ActiveState")),
+                          msg("sum-unload-action", lang, unit=unit)]
+        if entry.get("note"):
+            res["warnings"].append(msg("note", lang, note=entry["note"]))
+        if st.get("LoadState") == "not-found" or st.get("ActiveState") in ("inactive", "failed"):
+            res["ok"] = True
+            res["summary"].append(msg("noop-not-running", lang))
+            return res
+        res["ok"] = True
+        return res
+
+    if action == "install_model":
+        ml = cached("models", 300, collect_models_gufo)[0] or {}
+        rows = ml.get("rows", [])
+        row = next((r for r in rows if r["id"] == target), None)
+        res["label"] = msg("label-model", lang, target=target)
+        if ml.get("error"):
+            res["blocking"].append({"code": "models-unavailable",
+                                    "message": msg("models-list-fail", lang, err=ml["error"])})
+            return res
+        if row is None:
+            res["blocking"].append({"code": "unknown-model",
+                                    "message": msg("unknown-model", lang, target=target)})
+            return res
+        if "installed" in row["status"]:
+            res["ok"] = True
+            res["summary"] = [msg("noop-installed", lang, target=target, status=row["status"])]
+            return res
+        res["summary"] = [
+            msg("sum-inst-id", lang, id=target, size=row["size"], ext=row["extension"]),
+            msg("sum-inst-cmd", lang, target=target),
+            msg("sum-inst-target", lang, dir=CFG["gufo"]["models_dir"], target=target),
+            msg("sum-desc", lang, desc=row["desc"][:140]),
+        ]
+        res["warnings"].append(msg("net-warn", lang))
+        res["ok"] = True
+        return res
+
+    if action == "update_gufo":
+        up = CFG.get("update", {})
+        rel = cached("releases", 1800, collect_releases)[0] or {}
+        releases = rel.get("releases", [])
+        tag = target if target and target != "latest" else (releases[0]["tag"] if releases else None)
+        allowed_tags = {r["tag"] for r in releases}
+        if target and target != "latest" and target not in allowed_tags:
+            res["blocking"].append({"code": "bad-target",
+                                    "message": msg("bad-target", lang, target=target)})
+            return res
+        ver = collect_versions_cached()
+        chk = ver.get("checkout", {})
+        res["label"] = msg("label-update", lang, tag=tag or "?")
+        if rel.get("error"):
+            res["blocking"].append({"code": "releases",
+                                    "message": msg("releases-fail", lang, err=rel["error"])})
+        if not tag:
+            res["blocking"].append({"code": "no-tag", "message": msg("no-tag", lang)})
+            return res
+        installed = {chk.get("version_txt")} if chk.get("version_txt") else set()
+        for n in Path(CFG["gufo"]["state_dir"]).glob("gufo-*"):
+            m = VER_RE.search(n.name)
+            if m:
+                installed.add(m.group(0))
+        installed = sorted(x for x in installed if x)
+        nixp = nix_path()
+        tagdir = f"{CFG['gufo']['state_dir']}/gufo-{tag.lstrip('v')}"
+        res["summary"] = [
+            msg("sum-installed", lang, list=", ".join(installed) or "?"),
+            msg("sum-latest", lang, tag=tag, date=releases[0]["date"] if releases else "?"),
+            msg("steps-header", lang),
+            f"  1. git -C {chk.get('path')} fetch --tags origin",
+            f"  2. git -C {chk.get('path')} checkout {tag}",
+            f"  3. {(nixp or 'nix')} build --print-out-paths .#{up.get('nix_package', 'release')}  (Cachix: gufo.cachix.org)",
+            f"  4. ln -sfn <nix-store-path> {tagdir}",
+            msg("step-verify", lang, path=tagdir),
+        ]
+        if chk.get("dirty"):
+            res["blocking"].append({"code": "dirty",
+                                    "message": msg("dirty", lang, path=chk.get("path"))})
+        if not nixp:
+            res["blocking"].append({"code": "nix", "message": msg("nix-missing", lang)})
+        res["warnings"] += [msg("upd-warn-1", lang), msg("upd-warn-2", lang),
+                            msg("upd-warn-3", lang), msg("upd-warn-4", lang)]
+        res["ok"] = not res["blocking"]
+        return res
+
+    if action == "update_extension":
+        ext = cached("extensions", 60, collect_extensions)[0] or {}
+        rows = ext.get("rows", [])
+        row = next((r for r in rows if r["name"] == target), None)
+        res["label"] = msg("label-ext", lang, target=target)
+        if ext.get("error"):
+            res["blocking"].append({"code": "ext-unavailable",
+                                    "message": msg("ext-list-fail", lang, err=ext["error"])})
+            return res
+        if row is None or not row["installed"]:
+            res["blocking"].append({"code": "unknown-ext",
+                                    "message": msg("unknown-ext-update", lang, target=target)})
+            return res
+        res["summary"] = [
+            f"Extension: {target} {row.get('version') or ''} {row.get('note', '')}".strip(),
+            msg("sum-cmd-line", lang, cmd=f"gufo extension update {target}"),
+            msg("ext-upd-build", lang),
+        ]
+        res["ok"] = True
+        return res
+    if action == "install_extension":
+        ext = cached("extensions", 60, collect_extensions)[0] or {}
+        rows = ext.get("rows", [])
+        row = next((r for r in rows if r["name"] == target), None)
+        res["label"] = msg("label-ext", lang, target=target)
+        if ext.get("error"):
+            res["blocking"].append({"code": "ext-unavailable",
+                                    "message": msg("ext-list-fail", lang, err=ext["error"])})
+            return res
+        if row is None:
+            res["blocking"].append({"code": "unknown-ext",
+                                    "message": msg("unknown-ext-install", lang, target=target)})
+            return res
+        if row["installed"]:
+            res["ok"] = True
+            res["summary"] = [msg("noop-ext-installed", lang, target=target,
+                                  ver=row.get("version") or "")]
+            return res
+        if row["incompatible"]:
+            res["blocking"].append({"code": "ext-incompatible",
+                                    "message": msg("ext-incompatible", lang, target=target,
+                                                   note=row.get("note", ""))})
+            return res
+        binp = CFG["gufo"]["bin_release"]
+        bv = cached("versions", 600, collect_versions)[0] or {}
+        binver = next((b["ver_label"] for b in bv.get("binaries", [])
+                       if os.path.realpath(b["path"]) == os.path.realpath(binp)), "?")
+        sdk = gufo_sdk_dir()
+        res["summary"] = [
+            f"Extension: {target} {row.get('version') or ''} (Registry)",
+            msg("sum-cmd-line", lang, cmd=f"{binp} extension install {target}"),
+            msg("sum-target-bin", lang, bin=binp, ver=binver),
+            f"SDK: {sdk or '?'}",
+            msg("sum-desc", lang, desc=(row.get("desc") or "")[:140]),
+        ]
+        res["warnings"] = [
+            msg("ext-inst-warn-1", lang),
+            msg("ext-inst-warn-2", lang),
+            msg("ext-inst-warn-3", lang, bin=binp, target=target),
+        ]
+        res["ok"] = True
+        return res
+
+    res["blocking"].append({"code": "unknown-action", "message": msg("unknown-action", lang, action=action)})
+    return res
+
+
+# --------------------------------------------------------------------------- #
+# Jobs (async actions, with log + verification)
+# --------------------------------------------------------------------------- #
+
+JOBS_LOCK = threading.Lock()
+JOBS: dict = {}
+JOB_ORDER: list = []
+ACTIVE_TARGET: dict = {}
+
+
+def _job_set(jid: str, **kw) -> None:
+    with JOBS_LOCK:
+        if jid in JOBS:
+            JOBS[jid].update(kw)
+
+
+def _tail(path: str, n: int = 120) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        return "".join(lines[-n:])
+    except OSError:
+        return ""
+
+
+def _steps_with(jid: str, name: str, rc: int, msg: str) -> list:
+    with JOBS_LOCK:
+        steps = list(JOBS.get(jid, {}).get("steps", []))
+    steps.append({"name": name, "rc": rc, "msg": (msg or "").strip()[-400:], "at": now_ts()})
+    return steps
+
+
+def start_job(action: str, target: str, pre: dict, lang: str = "en"):
+    """Creates the job + starts its thread. Error dict if the target is busy."""
+    with JOBS_LOCK:
+        busy = ACTIVE_TARGET.get(target)
+        if busy and JOBS.get(busy, {}).get("state") in ("queued", "running"):
+            return {"error": msg("job-busy", lang, target=target, job=busy)}
+        slug = re.sub(r"[^A-Za-z0-9._-]", "_", target)[:40] or "none"
+        jid = (f"{action}-{slug}-{hashlib.sha1(target.encode()).hexdigest()[:8]}"
+               f"-{int(time.time())}")
+        JOBS[jid] = {"id": jid, "action": action, "target": target,
+                     "label": pre.get("label", target), "state": "queued",
+                     "started": now_ts(), "ended": None, "rc": None,
+                     "steps": [], "summary": pre.get("summary", []),
+                     "warnings": pre.get("warnings", []), "error": None,
+                     "warning": None, "lang": lang,
+                     "log": str(JOBS_DIR / f"{jid}.log")}
+        JOB_ORDER.append(jid)
+        del JOB_ORDER[:-50]
+        ACTIVE_TARGET[target] = jid
+    log("ACTION", f"{action} {target} job={jid} approved (confirm + preflight ok)")
+    threading.Thread(target=_job_runner, args=(jid, action, target, lang),
+                     daemon=True, name=f"job-{jid}").start()
+    return {"job": jid}
+
+
+def _step(jid: str, name: str, cmd: list, timeout: int, cwd=None, env=None, logfh=None,
+          lang: str = "en") -> tuple:
+    if logfh:
+        logfh.write(msg("step-cmd-line", lang, cmd=" ".join(cmd), ts=now_ts(), t=timeout) + "\n")
+        logfh.flush()
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, cwd=cwd, env=env)
+    except OSError as e:
+        _job_set(jid, steps=_steps_with(jid, name, 127, str(e)))
+        return 127, str(e)
+    t0 = time.time()
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, _ = p.communicate()
+        out = (out or "") + "\n" + msg("step-timeout", lang, t=timeout) + "\n"
+        rc = 124
+    if logfh:
+        logfh.write(out or "")
+        logfh.write(f"[rc={rc}, {time.time() - t0:.1f}s]\n")
+        logfh.flush()
+    _job_set(jid, steps=_steps_with(jid, name, rc, out or ""))
+    return rc, out or ""
+
+
+def _monitor_load(entry: dict, lang: str = "en") -> str:
+    """Waits until unit active + port listening + /health. Returns end-state string."""
+    unit = entry["unit"]
+    port = int(entry["port"])
+    deadline = time.time() + float(entry.get("start_timeout_s", 300))
+    last = ""
+    hc: int | None = None
+    while time.time() < deadline:
+        st = unit_state(unit)
+        act, sub = st.get("ActiveState"), st.get("SubState")
+        last = f"{act}/{sub}"
+        if act == "failed":
+            return msg("mon-failed", lang, unit=unit, sub=sub, log=entry.get("log"))
+        if act in ("active", "activating") and port_listening(port):
+            code, err = health_probe(port)
+            hc = code
+            if code == 200:
+                return "ready"
+            if code is not None and 400 <= code < 500:
+                return msg("mon-weak", lang, code=code, log=entry.get("log"))
+            # 5xx / no answer: model still loading -> keep polling until 200 or timeout
+        time.sleep(3)
+    return msg("mon-timeout", lang, t=entry.get("start_timeout_s", 300), last=last,
+               hc=hc, log=entry.get("log"))
+
+
+def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
+    _job_set(jid, state="running")
+    entry = managed_by_id(target) if action in ("load", "unload") else None
+    try:
+        with open(JOBS[jid]["log"], "w", encoding="utf-8") as logfh:
+            if action == "load":
+                if entry["kind"] == "script":
+                    env = dict(os.environ)
+                    env.update({k: str(v) for k, v in (entry.get("env") or {}).items()})
+                    rc, _ = _step(jid, "serve-script", [entry["script"]], 180, env=env,
+                                  logfh=logfh, lang=lang)
+                    if rc != 0:
+                        _job_set(jid, state="failed", rc=rc, ended=now_ts(),
+                                 error=msg("job-script-fail", lang, rc=rc))
+                        log("FAIL", f"load {target}: script rc={rc}")
+                        return
+                else:
+                    unit = Path(entry["unit"]).stem
+                    logf = entry.get("log") or str(BASE / f"{unit}.log")
+                    cmd = ["systemd-run", "--user", f"--unit={unit}",
+                           f"--description=Gufo Control: {entry.get('label', target)}",
+                           "--property=Restart=on-failure", "--property=RestartSec=3",
+                           "--property=StartLimitBurst=5", "--property=LimitMEMLOCK=infinity",
+                           f"--property=StandardOutput=append:{logf}",
+                           f"--property=StandardError=append:{logf}",
+                           "--", entry["bin"], *entry["args"]]
+                    rc, _ = _step(jid, "systemd-run", cmd, 60, logfh=logfh, lang=lang)
+                    if rc != 0:
+                        _job_set(jid, state="failed", rc=rc, ended=now_ts(),
+                                 error=msg("job-sd-run-fail", lang, rc=rc))
+                        log("FAIL", f"load {target}: systemd-run rc={rc}")
+                        return
+                end = _monitor_load(entry, lang)
+                if end == "ready":
+                    _job_set(jid, state="ready", rc=0, ended=now_ts())
+                    log("OK", f"load {target}: ready (unit {entry['unit']}, port {entry['port']})")
+                elif end.startswith("ready-weak"):
+                    _job_set(jid, state="ready", rc=0, ended=now_ts(), warning=end)
+                    log("WARN", f"load {target}: {end}")
+                else:
+                    _job_set(jid, state="failed", rc=1, ended=now_ts(), error=end)
+                    log("FAIL", f"load {target}: {end}")
+                return
+
+            if action == "unload":
+                unit = entry["unit"]
+                st0 = unit_state(unit)
+                if st0.get("LoadState") == "not-found" or st0.get("ActiveState") in ("inactive", "dead"):
+                    _job_set(jid, state="done", rc=0, ended=now_ts(),
+                             warning=msg("job-unload-noop", lang))
+                    log("OK", f"unload {target}: No-op ({unit} {st0.get('ActiveState')}/{st0.get('LoadState')})")
+                    return
+                rc, out = _step(jid, "stop", ["systemctl", "--user", "stop", unit], 180,
+                                logfh=logfh, lang=lang)
+                if rc != 0:
+                    _job_set(jid, state="failed", rc=rc, ended=now_ts(),
+                             error=msg("job-stop-fail", lang, rc=rc, out=out[-200:]))
+                    log("FAIL", f"unload {target}: {out[-200:]}")
+                    return
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    st = unit_state(unit)
+                    if st.get("ActiveState") in ("inactive", "failed") or st.get("LoadState") == "not-found":
+                        break
+                    time.sleep(2)
+                st = unit_state(unit)
+                port = entry.get("port")
+                freed = (port is None) or (int(port) not in port_map()[0])
+                _job_set(jid, state="done", rc=0, ended=now_ts(),
+                         warning=None if freed else msg("job-port-still", lang, port=port))
+                log("OK", f"unload {target}: {unit} -> {st.get('ActiveState')}, port free: {freed}")
+                return
+
+            if action == "install_model":
+                binp = CFG["gufo"]["bin_release"]
+                rc, out = _step(jid, "gufo-model-install",
+                                [binp, "model", "install", target], 3600, logfh=logfh, lang=lang)
+                cached("models", 0, collect_models_gufo)  # invalidate cache (ttl=0)
+                if rc == 0:
+                    _job_set(jid, state="done", rc=0, ended=now_ts())
+                    log("OK", f"install_model {target}: done")
+                else:
+                    _job_set(jid, state="failed", rc=rc, ended=now_ts(),
+                             error=msg("job-model-inst-fail", lang, rc=rc))
+                    log("FAIL", f"install_model {target}: rc={rc}")
+                return
+
+            if action == "update_gufo":
+                up = CFG.get("update", {})
+                chk = Path(CFG["gufo"]["checkout"])
+                tag = target if target and target != "latest" else None
+                if not tag:
+                    rel = cached("releases", 1800, collect_releases)[0] or {}
+                    tag = rel["releases"][0]["tag"] if rel.get("releases") else None
+                if not tag:
+                    _job_set(jid, state="failed", rc=1, ended=now_ts(), error=msg("no-tag", lang))
+                    return
+                ver = tag.lstrip("v")
+                ok = True
+                rc, _ = _step(jid, "git-fetch", ["git", "-C", str(chk), "fetch", "--tags", "origin"],
+                              300, logfh=logfh, lang=lang)
+                ok &= rc == 0
+                if ok:
+                    rc, _ = _step(jid, "git-checkout", ["git", "-C", str(chk), "checkout", tag],
+                                  60, logfh=logfh, lang=lang)
+                    ok &= rc == 0
+                if ok:
+                    rc, out = _step(jid, "nix-build",
+                                    [nix_path() or "nix", "build", "--print-out-paths",
+                                     f".#{up.get('nix_package', 'release')}"],
+                                    7200, cwd=str(chk), logfh=logfh, lang=lang)
+                    ok &= rc == 0
+                    if ok:
+                        lines = [l for l in out.strip().splitlines() if l.strip()]
+                        store = lines[-1].strip() if lines else ""
+                        if not store.startswith("/nix/store/"):
+                            ok = False
+                            log("FAIL", f"update_gufo {tag}: nix-build output unexpected: {store[:120]}")
+                        else:
+                            link = Path(CFG["gufo"]["state_dir"]) / f"gufo-{ver}"
+                            rc2, _ = _step(jid, "symlink", ["ln", "-sfn", store, str(link)], 30,
+                                           logfh=logfh, lang=lang)
+                            ok &= rc2 == 0
+                            if ok:
+                                rc3, _ = _step(jid, "verify",
+                                               [str(link / "bin" / "gufo"), "--version"], 30,
+                                               logfh=logfh, lang=lang)
+                                ok &= rc3 == 0
+                if ok:
+                    cached("versions", 0, collect_versions)
+                    _job_set(jid, state="done", rc=0, ended=now_ts(),
+                             warning=msg("job-upd-warn", lang))
+                    log("OK", f"update_gufo {tag}: installed + verified")
+                else:
+                    _job_set(jid, state="failed", rc=1, ended=now_ts(),
+                             error=msg("job-upd-step-fail", lang))
+                    log("FAIL", f"update_gufo {tag}: step failed")
+                return
+
+            if action == "update_extension":
+                binp = CFG["gufo"]["bin_release"]
+                rc, out = _step(jid, "gufo-extension-update",
+                                [binp, "extension", "update", target], 1800, logfh=logfh, lang=lang)
+                cached("extensions", 0, collect_extensions)
+                if rc == 0:
+                    _job_set(jid, state="done", rc=0, ended=now_ts())
+                    log("OK", f"update_extension {target}: done")
+                else:
+                    _job_set(jid, state="failed", rc=rc, ended=now_ts(),
+                             error=msg("job-ext-upd-fail", lang, target=target, rc=rc))
+                    log("FAIL", f"update_extension {target}: rc={rc}")
+                return
+            if action == "install_extension":
+                binp = CFG["gufo"]["bin_release"]
+                sdk = gufo_sdk_dir()
+                if sdk is None:
+                    _job_set(jid, state="failed", rc=2, ended=now_ts(),
+                             error=msg("job-sdk-missing", lang))
+                    log("FAIL", "install_extension: SDK missing")
+                    return
+                rc, out = _step(jid, "gufo-extension-install",
+                                [binp, "extension", "install", target], 1800,
+                                env={**os.environ, "GUFO_SDK_DIR": sdk}, logfh=logfh, lang=lang)
+                cached("extensions", 0, collect_extensions)  # invalidate cache (ttl=0)
+                chk = cached("extensions", 0, collect_extensions)[0] or {}
+                okrow = next((r for r in chk.get("rows", [])
+                              if r["name"] == target and r["installed"]), None)
+                if rc == 0 and not okrow:
+                    # gufo may write installed.json asynchronously - recollect once
+                    # before warning about a missing installed line
+                    time.sleep(3)
+                    chk = cached("extensions", 0, collect_extensions)[0] or {}
+                    okrow = next((r for r in chk.get("rows", [])
+                                  if r["name"] == target and r["installed"]), None)
+                if rc == 0 and okrow:
+                    _job_set(jid, state="done", rc=0, ended=now_ts())
+                    log("OK", f"install_extension {target}: installed {okrow.get('version')}")
+                elif rc == 0:
+                    _job_set(jid, state="done", rc=0, ended=now_ts(),
+                             warning=msg("job-ext-no-row", lang))
+                    log("WARN", f"install_extension {target}: rc=0 without installed line")
+                else:
+                    merr = re.search(r"error: .{0,200}", out or "")
+                    _job_set(jid, state="failed", rc=rc, ended=now_ts(),
+                             error=(msg("job-ext-inst-fail", lang, target=target, rc=rc)
+                                    + (msg("compiler-prefix", lang) + merr.group(0) if merr else "")
+                                    + msg("job-log-suffix", lang)))
+                    log("FAIL", f"install_extension {target}: rc={rc}"
+                               + (f" | {merr.group(0)}" if merr else ""))
+                return
+
+            _job_set(jid, state="failed", rc=2, ended=now_ts(),
+                     error=msg("job-unknown-action", lang))
+    except Exception as exc:  # noqa: BLE001
+        note_error(f"job {jid} ({action} {target}): {type(exc).__name__}: {exc}")
+        _job_set(jid, state="failed", rc=1, ended=now_ts(),
+                 error=msg("job-internal", lang, type=type(exc).__name__, exc=exc))
+    finally:
+        with JOBS_LOCK:
+            if ACTIVE_TARGET.get(target) == jid:
+                ACTIVE_TARGET.pop(target, None)
+            j = JOBS.get(jid)
+            if j:
+                j.setdefault("ended", now_ts())
+
+
+# --------------------------------------------------------------------------- #
+# Status-Assembly
+# --------------------------------------------------------------------------- #
+
+def build_status() -> dict:
+    global LAST_UNITS
+    errors: list = []
+    with ERRORS_LOCK:
+        errors = list(ERRORS)
+
+    mem = mem_info()
+    vp, verr = vram_pct()
+    if verr:
+        errors.append({"ts": now_ts(), "msg": f"VRAM: {verr}"})
+    ports, perr = port_map()
+    if perr:
+        errors.append({"ts": now_ts(), "msg": f"Ports: {perr}"})
+
+    versions, v_loading = cached("versions", 600, collect_versions)
+    models, m_loading = cached("models", 300, collect_models_gufo)
+    exts, e_loading = cached("extensions", 60, collect_extensions)
+    rels, r_loading = cached("releases", 1800, collect_releases)
+    disk, d_loading = cached("disk", 600, scan_disk)
+    disc_u, u_loading = cached("discovered_units", 60, list_units_gufo)
+
+    managed_list = CFG.get("managed", [])
+    readonly_list = CFG.get("readonly", [])
+    units: dict = {}
+    for e in managed_list:
+        units[e["unit"]] = {"unit": e["unit"], "id": e.get("id"), "managed": True,
+                            "readonly": False, "label": e.get("label", e["unit"]),
+                            "port": e.get("port"), "model_label": e.get("model_label"),
+                            "resident_gib": e.get("resident_gib"),
+                            "resident_estimated": e.get("resident_estimated", True),
+                            "note": e.get("note")}
+    for e in readonly_list:
+        units[e["unit"]] = {"unit": e["unit"], "id": e.get("id"), "managed": False,
+                            "readonly": True, "label": e.get("label", e["unit"]),
+                            "port": e.get("port"), "model_label": e.get("model_label"),
+                            "note": e.get("note")}
+    known = set(units)
+    for du in disc_u:
+        if du["unit"] not in known:
+            units[du["unit"]] = {"unit": du["unit"], "id": None, "managed": False,
+                                 "readonly": True, "discovered": True,
+                                 "label": du.get("desc") or du["unit"]}
+            known.add(du["unit"])
+
+    def fill(u: dict) -> None:
+        st = unit_state(u["unit"])
+        u["load"] = st.get("LoadState") or u.get("load")
+        u["active"] = st.get("ActiveState")
+        u["sub"] = st.get("SubState")
+        u["desc"] = st.get("Description") or u.get("desc")
+        try:
+            pid = int(st.get("MainPID") or 0) or None
+        except ValueError:
+            pid = None
+        u["pid"] = pid
+        u["rss_gib"] = proc_rss_gib(pid)
+        u["bin"] = proc_exe(pid)
+        with HEALTH_LOCK:
+            h = HEALTH.get(u["unit"])
+        u["healthy"] = (h if h and time.time() - _parse_ts(h.get("ts", "")) < 120 else None)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(fill, units.values()))
+    unit_list = sorted(units.values(), key=lambda x: (not x.get("managed"), x["unit"]))
+    LAST_UNITS = unit_list
+
+    binaries = (versions or {}).get("binaries", [])
+    script_use: dict = {}
+    for e in CFG.get("managed", []):
+        sp = e.get("script")
+        if not sp:
+            continue
+        try:
+            stxt = Path(sp).expanduser().read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r'GUFO_BIN="([^"]+)"', stxt):
+            script_use.setdefault(os.path.realpath(m.group(1)), set()).add(
+                e.get("unit") or e["id"])
+    for b in binaries:
+        b["in_use_by"] = sorted(
+            {u["unit"] for u in unit_list
+             if u.get("bin") and os.path.realpath(u["bin"]) == b.get("realpath")}
+            | script_use.get(b.get("realpath"), set()))
+
+    chk = (versions or {}).get("checkout", {})
+    releases = (rels or {}).get("releases", [])
+    latest = releases[0]["tag"] if releases else None
+    installed_set = set()
+    if chk.get("version_txt"):
+        installed_set.add(chk["version_txt"])
+    for n in Path(CFG["gufo"]["state_dir"]).glob("gufo-*"):
+        m = VER_RE.search(n.name)
+        if m:
+            installed_set.add(m.group(0))
+    max_inst = max(installed_set, key=semver) if installed_set else None
+    update_avail = bool(latest and (not max_inst or semver(latest) > semver(max_inst)))
+
+    events = []
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            events = f.readlines()[-12:]
+    except OSError:
+        pass
+
+    with JOBS_LOCK:
+        jobs = [dict(JOBS[j]) for j in JOB_ORDER[-8:]][::-1]
+        jobs_active = [{"id": j, "action": JOBS[j].get("action"),
+                        "target": JOBS[j].get("target")}
+                       for j, e in JOBS.items() if e.get("state") in ("queued", "running")]
+    for j in jobs:
+        j["log"] = str(JOBS_DIR / f"{j['id']}.log")
+        j["log_tail"] = _tail(j["log"], 40) if j["state"] in ("running", "queued") else None
+
+    return {
+        "ts": now_ts(),
+        "app": {"version": APP_VERSION, "port": APP_PORT, "host": APP_HOST},
+        "errors": errors[-10:],
+        "resources": {"mem": mem, "vram_pct": vp,
+                      "ports": {str(p): v for p, v in sorted(ports.items())
+                                if 8000 <= p <= 8999}},
+        "gufo": {
+            "checkout": chk, "binaries": binaries,
+            "latest_release": releases[0] if releases else None,
+            "releases": releases,
+            "update": {"available": update_avail,
+                       "installed": sorted(installed_set, key=semver, reverse=True),
+                       "latest": latest},
+            "loading": {"versions": v_loading, "releases": r_loading},
+        },
+        "units": unit_list,
+        "models_gufo": {"rows": (models or {}).get("rows", []),
+                        "loaded_at": (models or {}).get("loaded_at"),
+                        "error": (models or {}).get("error"), "loading": m_loading},
+        "models_disk": {"rows": (disk or {}).get("rows", []),
+                        "scanned_at": (disk or {}).get("scanned_at"), "loading": d_loading},
+        "extensions": {"rows": (exts or {}).get("rows", []),
+                       "loaded_at": (exts or {}).get("loaded_at"),
+                       "error": (exts or {}).get("error"), "loading": e_loading},
+        "jobs": jobs,
+        "jobs_active": jobs_active,
+        "events": [e.rstrip("\n") for e in events],
+        "loading_any": any([v_loading, m_loading, e_loading, r_loading, d_loading, u_loading]),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"gufo-control/{APP_VERSION}"
+
+    def log_message(self, fmt, *args):  # keep journal quiet
+        pass
+
+    def _send(self, code: int, obj) -> None:
+        body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 65536:
+            return None
+        try:
+            obj = json.loads(self.rfile.read(n).decode("utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+
+    def _log_path(self, src: str):
+        if src == "control":
+            return str(LOG_PATH)
+        if src.startswith("job:"):
+            jid = src[4:]
+            with JOBS_LOCK:
+                if jid in JOBS:
+                    return JOBS[jid].get("log")
+            return None
+        if src.startswith("unit:"):
+            unit = src[5:]
+            for e in CFG.get("managed", []) + CFG.get("readonly", []):
+                if e["unit"] == unit and e.get("log"):
+                    return e["log"]
+            stem = Path(unit).stem
+            for cand in (Path.home() / f"gufo-{stem}.log", Path.home() / f"{stem}.log"):
+                if cand.is_file():
+                    return str(cand)
+            return None
+        return None
+
+    def _host_ok(self) -> bool:
+        """DNS-rebinding/CSRF hardening: Host + Origin only on local app addresses."""
+        port = CFG.get("app", {}).get("port", 8788)
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        if (self.headers.get("Host") or "").strip().lower() not in allowed:
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        return not origin or origin in {f"http://{h}" for h in allowed}
+
+    def do_GET(self):
+        lang = lang_from(self.headers)
+        if not self._host_ok():
+            self._send(403, {"ok": False, "error": msg("http-host", lang)})
+            return
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        try:
+            if u.path == "/":
+                try:
+                    self._send_html((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+                except OSError as e:
+                    self._send(500, {"ok": False, "error": f"index.html: {e}"})
+                return
+            if u.path == "/api/status":
+                try:
+                    self._send(200, build_status())
+                except (BrokenPipeError, ConnectionResetError):
+                    # client aborts mid-response (e.g. browser tab closed) — not an app error
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    note_error(f"/api/status: {type(exc).__name__}: {exc}")
+                    self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            if u.path == "/api/job":
+                jid = (q.get("id") or [""])[0]
+                with JOBS_LOCK:
+                    j = JOBS.get(jid)
+                    if j is None:
+                        self._send(404, {"ok": False, "error": msg("http-job", lang)})
+                        return
+                    j = dict(j)
+                j["log_tail"] = _tail(j.get("log", ""), 120)
+                j.pop("log", None)
+                self._send(200, {"ok": True, "job": j})
+                return
+            if u.path == "/api/log":
+                src = (q.get("src") or [""])[0]
+                path = self._log_path(src)
+                if not path:
+                    self._send(400, {"ok": False, "error": msg("http-log-src", lang, src=src)})
+                    return
+                self._send(200, {"ok": True, "src": src, "tail": _tail(path, 300)})
+                return
+            self._send(404, {"ok": False, "error": msg("http-path", lang)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_POST(self):
+        lang = lang_from(self.headers)
+        if not self._host_ok():
+            self._send(403, {"ok": False, "error": msg("http-host", lang)})
+            return
+        ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ct != "application/json":
+            self._send(415, {"ok": False, "error": msg("http-ct", lang)})
+            return
+        u = urlparse(self.path)
+        body = self._read_json()
+        if body is None:
+            self._send(400, {"ok": False, "error": msg("http-json-bad", lang)})
+            return
+        action = body.get("action")
+        target = str(body.get("target") or "")
+        if u.path == "/api/dryrun":
+            try:
+                pre = preflight(action, target, lang=lang)
+            except Exception as exc:  # noqa: BLE001
+                note_error(f"/api/dryrun: {type(exc).__name__}: {exc}")
+                self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            self._send(200, {"ok": True, "dryrun": pre})
+            return
+        if u.path == "/api/action":
+            if body.get("confirm") is not True:
+                self._send(400, {"ok": False, "error": msg("http-confirm-missing", lang)})
+                return
+            try:
+                pre = preflight(action, target, acks=body.get("acks") or [], lang=lang)
+            except Exception as exc:  # noqa: BLE001
+                note_error(f"/api/action: {type(exc).__name__}: {exc}")
+                self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            if not pre["ok"]:
+                self._send(409, {"ok": False, "dryrun": pre})
+                return
+            acks = set(body.get("acks") or [])
+            missing = [b["ack"] for b in pre.get("ack_required", []) if b["ack"] not in acks]
+            if missing:
+                self._send(409, {"ok": False, "dryrun": pre,
+                                 "error": msg("http-acks-missing", lang,
+                                              list=", ".join(missing))})
+                return
+            r = start_job(action, target, pre, lang)
+            if r and r.get("error"):
+                self._send(409, {"ok": False, "error": r["error"]})
+                return
+            self._send(200, {"ok": True, **r})
+            return
+        self._send(404, {"ok": False, "error": msg("http-path", lang)})
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+
+def main() -> int:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    pm, _ = port_map()
+    if APP_PORT in pm:
+        occ = pm[APP_PORT]
+        log("ERROR", f"Port {APP_PORT} occupied by PID {occ.get('pid')} ({occ.get('proc')}) — aborting")
+        return 1
+    log("START", f"Gufo Control {APP_VERSION} on http://{APP_HOST}:{APP_PORT} (PID {os.getpid()})")
+    for key, ttl, fn in (("versions", 600, collect_versions),
+                          ("models", 300, collect_models_gufo),
+                          ("extensions", 300, collect_extensions),
+                          ("releases", 1800, collect_releases),
+                          ("disk", 600, scan_disk),
+                          ("discovered_units", 60, list_units_gufo)):
+        cached(key, ttl, fn)
+    threading.Thread(target=health_prober, daemon=True, name="health-prober").start()
+    srv = ThreadingHTTPServer((APP_HOST, APP_PORT), Handler)
+    srv.daemon_threads = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        log("STOP", "KeyboardInterrupt")
+    finally:
+        srv.server_close()
+        log("STOP", f"Gufo Control stopped (PID {os.getpid()})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
