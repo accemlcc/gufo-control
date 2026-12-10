@@ -3,3 +3,5 @@ control.log
 jobs/
 __pycache__/
 *.pyc
+# local UI screenshots (not published)
+test-screenshot*.png

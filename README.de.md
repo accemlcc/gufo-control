@@ -1,7 +1,7 @@
 # Gufo Control
 
 Lokale Web-App (127.0.0.1:8788) für Start/Stop/Status des gufo-Serve-Stacks auf M1
-(Strix Halo, gfx1151). Build: 2026-12-10. Team-Kontext: `/run/media/arnomatic/ssd_ext/opencode/team/`.
+(Strix Halo, gfx1151). Build: 2026-12-10. Team-Kontext: lokales Team-Wiki.
 
 Sprache: UI EN (Default) + DE-Schalter im Header; Server-Meldungen folgen dem
 `X-Gufo-Lang`-Header (MSG-Tabelle in `app.py`). Config.yaml + Job-Logs englisch.
@@ -36,7 +36,7 @@ Update-Karte, Log-Pane. Polling 3 s.
 3. **Aktionen: Dry-Run → explizite Bestätigung → Ausführung → Verifikation.**
    `/api/dryrun` zeigt exakt was passiert, inkl. der Stop-Block-Nebeneffekte der
    Skripte (welche aktiven Units gestoppt werden — dynamisch belegt, nicht geraten)
-   und Entry-Notizen (z.B. Hermes-Default bei ling32). `/api/action` verlangt
+   und Entry-Notizen (z.B. Main-Agent-Default bei ling32). `/api/action` verlangt
    `confirm:true` + Acknowledgment für jede aktive Unit, die das Skript stoppen
    würde, und validiert server-seitig erneut. Idempotent: aktive Unit → No-Op;
    belegter Port → Ablehnung (App tötet keine Prozesse); pro Ziel max. ein Job.
@@ -61,8 +61,8 @@ Update-Karte, Log-Pane. Polling 3 s.
    verschluckt. Bindung nur 127.0.0.1 (kein Remote-Zugriff, daher keine Auth).
 
 **ling32:** im ersten Build read-only (Briefing-Constraint "nicht versehentlich
-anfassen"); auf expliziten Wunsch (Mike, 2026-12-10) als verwaltbar umgestellt —
-Load/Unload nur mit Confirm, Unload-Dry-Run warnt, dass der Hermes-Default
+anfassen"); auf expliziten Wunsch (User, 2026-12-10) als verwaltbar umgestellt —
+Load/Unload nur mit Confirm, Unload-Dry-Run warnt, dass der Main-Agent-Default
 ("Ling 3.2 Air") dann auf einen toten Port zeigt.
 
 ## Belegte Fakten (2026-12-10, eigene Messungen)
@@ -74,7 +74,7 @@ Load/Unload nur mit Confirm, Unload-Dry-Run warnt, dass der Hermes-Default
 | Aktive gufo-Binaries: build/ling32-release (gufo-ling32.service, :8101); gufo-0.40.0 = nix-store 37f2000; gufo-main-sdk = f816a9b | `/api/status`, `ps`, `readlink /proc/*/exe` |
 | gufo-ling32 (vor Unload) aktiv, /health 200, RSS ~11.3 GiB, GTT-Belegung ~94 % × 120 GiB ≈ 113 GiB; RAM frei damals 11.8 GiB | `curl :8101/health`, `free -g`, `rocm-smi`, sysfs `mem_info_gtt_total` |
 | gufo.service (Qwen3.8 Flash Next 0.34.0, podman) FAILED | `systemctl --user list-units` |
-| gufo-image-studio aktiv :8787 (keine /health-Antwort → 404); hermes-gateway aktiv; Hermes model.default = "Ling 3.2 Air" | `systemctl`, `curl`, `hermes config get` |
+| gufo-image-studio aktiv :8787 (keine /health-Antwort → 404); main-agent gateway aktiv; Main-Agent model.default = "Ling 3.2 Air" | `systemctl`, `curl`, agent config |
 | `gufo model list`: 13 Modelle; qwen4-35b-a3b-q4 + qwen-image-2.1-turbo installiert | `~/.local/state/gufo-0.40.0/bin/gufo model list` |
 | `gufo extension list`: 39 Zeilen; flint 0.5.0 "[installed, needs update]" | dito `extension list` |
 | FLUX.2-klein-4B resident 15224 MiB (gemessen im Lauf vom 10.12. 08:57) | `~/gufo-flux-klein.log` |
@@ -88,15 +88,14 @@ Load/Unload nur mit Confirm, Unload-Dry-Run warnt, dass der Hermes-Default
   (aktiv). `load qwen4-35b` → zusätzlich Port 8101 belegt durch PID 1538137 (gufo).
 - **Ling32-Unload + Flux-Start (auf expliziten Wunsch):** `unload ling32` → done,
   Port 8101 frei, RAM frei 12 → 108 GiB; danach `load flux-klein-4b` → ready,
-  /health 200, /v1/models → "FLUX.2-klein-4B". Hermes-Default bleibt "Ling 3.2 Air"
-  → Sarah-LLM bis Reload offline (im Dry-Run sichtbar gewarnt).
+  /health 200, /v1/models → "FLUX.2-klein-4B". Main-Agent-Default bleibt "Ling 3.2 Air"
+  → Default-LLM bis Reload offline (im Dry-Run sichtbar gewarnt).
 - **Install:** `install_model embeddinggemma-2` → rc=0, 1.53 GB in 22 s (69 MB/s).
 - **Load/Unload Zyklus:** `load embeddinggemma2` → ready ~3 s, /health 200,
   Embedding-Request 768 dims; `unload` → Port 8095 frei; zweiter Unload →
   done + No-op-Warnung.
 - **Fehlerpfade:** ohne `confirm` → 400; unbekanntes Ziel (`../../etc`) → blocking
   "unknown"; read-only-Unload (gufo-image-studio u.a.) → blocking.
-- **UI:** Screenshot `test-screenshot.png` (vollständige Seite, alle Sektionen).
 - **Guard-Kalibrierung (10.12., nach User-Report):** ling32-Resident stand auf 113 GiB (rocm-smi-Proxy
   94 % × 120 GiB GTT) → Load wurde bei 108 GiB frei blockiert, obwohl das Modell exakt damit lief.
   Neu gemessen via MemAvailable-Delta beim Unload (11.8 → 108.3 GiB = 96.5 GiB freigegeben) →
@@ -180,7 +179,7 @@ Load/Unload nur mit Confirm, Unload-Dry-Run warnt, dass der Hermes-Default
 - **gufo-0.41.0 installiert + verifiziert** (10.12. 18:23); Extensions muessen pro
   Version neu gebaut werden — gemma4 wartet auf Upstream-Fix fuer gufo 0.41
   (siehe Test-Evidenz oben).
-- **Sarah-LLM:** ling32 wieder aktiv mit /health 200 (Stand 10.12. 18:34).
+- **Default-LLM:** ling32 wieder aktiv mit /health 200 (Stand 10.12. 18:34).
 - **krea2-lustify:** Modellpfad ist ein Symlink-Layout (du zeigt 20 KB) — Load zur
   Laufzeit ungetestet; Guard warnt sichtbar, gufo entscheidet zur Laufzeit.
 - **gufo.service FAILED** (0.34.0/podman): bewusst nicht repariert (außerhalb Scope);
@@ -204,6 +203,5 @@ Load/Unload nur mit Confirm, Unload-Dry-Run warnt, dass der Hermes-Default
 ~/gufo-control/gufo-control.service.template
 ~/gufo-control/install.sh                 Unit installieren + starten
 ~/gufo-control/control.log, jobs/         Aktionen + Job-Logs
-~/gufo-control/test-screenshot.png        UI-Evidenz 2026-12-10 (Layout-Feinschliff)
 ~/gufo-control/README.de.md               deutsche Fassung dieser README
 ```

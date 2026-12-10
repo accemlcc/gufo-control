@@ -351,7 +351,7 @@ function renderUpd(){
   h+='<div class="kv"><span>'+t("upd_latest")+'</span><b class="nw">'+(rel?esc(rel.tag)+' ('+esc(rel.date)+') <a href="'+esc(rel.url)+'" target="_blank">'+t("release")+'</a>':t("rel_fail"))+'</b></div>';
   h+='<details><summary>'+t("rel_notes",{tag:esc(rel?rel.tag:"?")})+'</summary><pre>'+esc(rel?rel.excerpt:"–")+'</pre></details>';
   h+='<h2 style="margin-top:12px">'+t("binaries")+'</h2><div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th></tr>';
-  for(const b of (g.binaries||[])) h+='<tr><td><code class="ell" style="max-width:300px" title="'+esc(b.path)+'">'+esc(b.path.replace(/^\/home\/arnomatic\//,"~/"))+'</code></td><td><span class="ell" style="max-width:210px" title="'+esc(b.version||"")+'">'+esc(b.ver_label||b.version||("rc="+b.rc))+'</span></td><td><span class="ell" style="max-width:220px" title="'+esc((b.in_use_by||[]).join(", "))+'">'+esc((b.in_use_by||[]).join(", ")||"–")+'</span></td></tr>';
+  for(const b of (g.binaries||[])) h+='<tr><td><code class="ell" style="max-width:300px" title="'+esc(b.path)+'">'+esc(b.path.replace(/^\/home\/[^/]+\//,"~/"))+'</code></td><td><span class="ell" style="max-width:210px" title="'+esc(b.version||"")+'">'+esc(b.ver_label||b.version||("rc="+b.rc))+'</span></td><td><span class="ell" style="max-width:220px" title="'+esc((b.in_use_by||[]).join(", "))+'">'+esc((b.in_use_by||[]).join(", ")||"–")+'</span></td></tr>';
   h+='</table></div>';
   h+='<p><button class="primary" data-act="update_gufo" data-target="latest">'+t("upd_btn")+'</button> <span class="muted">'+t("upd_note")+'</span></p>';
   $("upd").innerHTML=h;

@@ -38,7 +38,7 @@ update:
 # --------------------------------------------------------------------------- #
 managed:
   - id: ling32
-    label: "Ling 3.2 Air fastattn-q6q6 — Sarah standard (:8101, 256K, MTP+Vision)"
+    label: "Ling 3.2 Air fastattn-q6q6 — default LLM (:8101, 256K, MTP+Vision)"
     unit: gufo-ling32.service
     kind: script
     script: ~/serve-ling32-m1.sh
@@ -53,9 +53,9 @@ managed:
     script_stops: [gufo.service, gufo-flint.service, gufo-kolibri.service, gufo-qwen4.service, gufo-qwen-image.service, gufo-krea2.service, gufo-krea2-lustify.service, gufo-ling32.service]
     side_effects:
       - "Script stop block: all gufo units + gufo-ling32 itself, podman rm -f gufo, pkill 'gufo serve llm' + 'bin/llama-vulkan/llama-server'"
-      - "Sets Hermes model.default='Ling 3.2 Air' (+ context_length 262144, vision=true) on port 8101"
+      - "Sets main-agent model.default='Ling 3.2 Air' (+ context_length 262144, vision=true) on port 8101"
       - "Truncates ~/gufo-ling32.log on start"
-    note: "Sarah standard model. Unload leaves the Hermes default pointing at a dead port — Sarah requests fail until reload. Manageable since 2026-12-10 on explicit request (previously read-only)."
+    note: "Default LLM model. Unload leaves the main-agent default pointing at a dead port — agent requests fail until reload. Manageable since 2026-12-10 on explicit request (previously read-only)."
   - id: qwen4-35b
     label: "Qwen4 35B-A3B (UD-Q4_K_XL, MTP+Vision, 256K)"
     unit: gufo-qwen4.service
@@ -73,7 +73,7 @@ managed:
     side_effects:
       - "Script stop block: gufo.service, gufo-flint, gufo-kolibri, gufo-qwen4, gufo-ling32"
       - "podman rm -f gufo + pkill 'gufo serve llm' and 'bin/llama-vulkan/llama-server'"
-      - "Sets Hermes model.default='Qwen4 35B-A3B', context_length=262144, vision=true (port 8101)"
+      - "Sets main-agent model.default='Qwen4 35B-A3B', context_length=262144, vision=true (port 8101)"
       - "Truncates ~/gufo-qwen4.log on start"
 
   - id: flux-klein-4b
@@ -93,7 +93,7 @@ managed:
     script_stops: [gufo.service, gufo-flint.service, gufo-kolibri.service, gufo-qwen4.service, gufo-ling32.service, gufo-qwen-image.service, gufo-krea2.service, gufo-krea2-lustify.service, gufo-flux-klein.service]
     side_effects:
       - "Script stop block: all LLM units (:8101) + all image units (:8094) + gufo.service"
-      - "No Hermes interference (port != 8101)"
+      - "No main-agent interference (port != 8101)"
       - "LoRA args from ~/.local/share/gufo/loras/*.safetensors (by the script)"
       - "Truncates ~/gufo-flux-klein.log on start"
 
@@ -193,7 +193,7 @@ managed:
     log: ~/gufo-embedding.log
     script_stops: []   # direct: stops no other units
     side_effects:
-      - "Own transient unit gufo-embedding.service on :8095 — no stop blocks, no Hermes interference"
+      - "Own transient unit gufo-embedding.service on :8095 — no stop blocks, no main-agent interference"
       - "Truncates ~/gufo-embedding.log on start (app builds systemd-run, pattern like serve-*.sh)"
 
 # --------------------------------------------------------------------------- #
@@ -205,7 +205,7 @@ readonly:
     port: 8787
 
   - unit: hermes-gateway.service
-    label: "Hermes Agent Gateway — messaging integration, read-only"
+    label: "Main agent gateway — messaging integration, read-only"
 
   - unit: gufo.service
     label: "Qwen3.8 Flash Next (podman, :8101, 0.34.0) — FAILED since at least 2026-12-10"
