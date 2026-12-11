@@ -8,7 +8,8 @@ Schlanke lokale Web-Oberfläche (`http://127.0.0.1:8788`) zur Steuerung eines [G
 
 ## Funktionen
 
-- **Service-Dashboard (`systemd --user`):** Live-Status, Port, PID, RSS-Speicher, `/health`-Probe sowie Load-/Unload-Buttons für freigegebene Gufo-Services (LLM, Bild, Embeddings) plus Read-Only-Überwachung für Begleit-Services.
+- **Service-Dashboard (`systemd --user`):** Live-Status, Port, PID, RSS-Speicher, `/health`-Probe sowie Load-/Unload-Buttons für konfigurierte Dienste und **automatisch erkannte Gufo-Store-Modelle** (LLM, Bild, Embeddings, TTS, ASR, Rerank, Video, Decision) plus Read-Only-Überwachung für Begleit-Services.
+- **Parallele Modality-Slots + OOM-Schutz:** Per `gufo model install` installierte Modelle erscheinen automatisch mit eigenen Modality-Ports (`:8101` LLM, `:8094` Bild, `:8095` Embedding, `:8096` TTS, `:8097` ASR, `:8098` Rerank, `:8099` Video, `:8100` Decision), sodass z. B. TTS, ASR und Embeddings **parallel** zu LLM oder Bildserver laufen können — jeder Start bleibt durch den Live-`MemAvailable`-OOM-Check (`Resident × 1.2 + Reserve`) und Port-Prüfung abgesichert.
 - **Dry-Run → Bestätigen → Verifizieren:** Vor jeder Aktion zeigt ein Preflight-Dialog exakte Kommandos, freien RAM-Headroom (`MemAvailable` + Reserve + Sicherheitsfaktor), aktive Units, die ein Skript stoppen würde (mit expliziten Checkboxen), sowie Hinweise.
 - **Modelle & Plattenübersicht:** Zeigt `gufo model list` (mit Ein-Klick-Installation) und scannt lokale Modellordner inkl. Größenangabe.
 - **Extensions-Manager:** Listet eingebaute, installierte und Registry-Extensions (`gufo extension list`) mit Ein-Klick-Install und Update gegen das Gufo-SDK.
@@ -71,9 +72,9 @@ systemctl --user restart gufo-control.service
 | `models_dir` | Gufo-Modell-Store (Standard `~/.local/share/gufo/models`). |
 | `manual_models_dir` | Optionaler Ordner für manuell geladene GGUF-/Diffusers-Modelle (erscheint in der Platten-Tabelle). |
 
-### Abschnitt `managed:`
+### Abschnitt `managed:` & `auto_managed:` (Store-Erkennung)
 
-Alles unter `managed:` ist eine **explizite Whitelist** — nur hier eingetragene Dienste erhalten Load-/Unload-Buttons. Es gibt zwei Modi:
+Explizite Einträge unter `managed:` haben immer Vorrang (eigene Skripte, Flags oder gemessene RAM-Werte). Zusätzlich werden bei `auto_managed.enabled: true` (Standard) alle im Gufo-Store installierten Modelle (`~/.local/share/gufo/models/installed.json`), die noch nicht unter `managed:` stehen, automatisch als parallele `kind: direct`-Units auf dem passenden Modality-Port eingeblendet (`script_stops: []`, inkl. OOM-Prüfung). Unter `managed:` gibt es zwei Modi:
 
 1. **`kind: direct` (ohne eigene Startskripte):** Gufo Control startet `gufo serve ...` direkt über `systemd-run --user`.
    ```yaml

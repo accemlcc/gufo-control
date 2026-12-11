@@ -8,7 +8,8 @@ Lightweight local web UI (`http://127.0.0.1:8788`) for managing a [Gufo](https:/
 
 ## Features
 
-- **Service Dashboard (`systemd --user`):** Live status, port, PID, RSS memory, `/health` probe, and Load / Unload controls for whitelisted Gufo services (LLM, image, embedding), plus read-only monitoring for companion services.
+- **Service Dashboard (`systemd --user`):** Live status, port, PID, RSS memory, `/health` probe, and Load / Unload controls for configured services and **auto-discovered Gufo store models** (LLM, image, embedding, TTS, ASR, rerank, video, decision), plus read-only monitoring for companion services.
+- **Parallel Modality Slots + OOM Guard:** Models installed via `gufo model install` automatically appear with dedicated per-modality ports (`:8101` LLM, `:8094` image, `:8095` embedding, `:8096` TTS, `:8097` ASR, `:8098` rerank, `:8099` video, `:8100` decision) so TTS/ASR/embeddings can run **in parallel** alongside your LLM or image server — while every load is gated by live `MemAvailable` RAM headroom (`resident × 1.2 + reserve`) and port-occupancy checks.
 - **Dry-Run → Confirm → Verify Workflow:** Every action opens a preflight dialog showing exact commands, RAM headroom (`MemAvailable` + reserve + safety factor), active units that a script would stop (with explicit checkboxes), and warnings before anything runs.
 - **Models & Disk Overview:** Lists `gufo model list` (with one-click install) and scans your local model directories with sizes.
 - **Extensions Manager:** Displays built-in, installed, and registry extensions (`gufo extension list`) with one-click install and update against your Gufo SDK.
@@ -70,9 +71,9 @@ systemctl --user restart gufo-control.service
 | `models_dir` | Gufo model store directory (default `~/.local/share/gufo/models`). |
 | `manual_models_dir` | Optional directory of manually downloaded GGUF / Diffusers models to include in the disk table. |
 
-### `managed:` services
+### `managed:` services & `auto_managed:` store discovery
 
-Everything in `managed:` is an **explicit whitelist** — only entries configured here get Load / Unload buttons. Two launch modes are supported:
+Explicit entries under `managed:` take full precedence (custom scripts, flags, or measured RAM values). In addition, when `auto_managed.enabled: true` (the default), any model installed in Gufo's store (`~/.local/share/gufo/models/installed.json`) that is not already listed under `managed:` is automatically exposed with a `kind: direct` unit on its modality port slot (`script_stops: []`, parallel-safe, OOM-checked). Two launch modes are supported under `managed:`:
 
 1. **`kind: direct` (no wrapper script needed):** Gufo Control launches `gufo serve ...` via `systemd-run --user`.
    ```yaml

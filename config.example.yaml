@@ -36,6 +36,23 @@ resources:
 update:
   nix_package: release     # flake output: release | default | sdk | release-sdk
 
+# Auto-discover models installed in gufo's store (~/.local/share/gufo/models/installed.json)
+# that are not already configured under `managed:` below. Each modality gets its own
+# parallel port slot (e.g., TTS + ASR + Embedding can run alongside LLM + Image),
+# while every load remains guarded by the live MemAvailable OOM headroom check.
+auto_managed:
+  enabled: true
+  host: 127.0.0.1
+  ports:
+    llm: 8101
+    image: 8094
+    embedding: 8095
+    tts: 8096
+    asr: 8097
+    rerank: 8098
+    video: 8099
+    decision: 8100
+
 # --------------------------------------------------------------------------- #
 # Managed services (Load / Unload buttons)
 #

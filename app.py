@@ -487,7 +487,7 @@ def list_units_gufo() -> list:
     """All loaded/managed gufo* units plus any units explicitly listed in config.yaml."""
     _, out, _ = sysctl("list-units", "--all", "--no-pager", timeout=20)
     _, out2, _ = sysctl("list-unit-files", "--no-pager", timeout=20)
-    cfg_units = {e["unit"] for e in CFG.get("managed", []) + CFG.get("readonly", []) if e.get("unit")}
+    cfg_units = {e["unit"] for e in all_managed() + CFG.get("readonly", []) if e.get("unit")}
     found: dict = {}
     for text in (out, out2):
         for line in text.splitlines():
@@ -967,8 +967,180 @@ def health_prober() -> None:
 # Preflight (dry-run) — identical logic for /api/dryrun and /api/action
 # --------------------------------------------------------------------------- #
 
+DEFAULT_MODALITY_PORTS = {
+    "llm": 8101,
+    "image": 8094,
+    "embedding": 8095,
+    "tts": 8096,
+    "asr": 8097,
+    "rerank": 8098,
+    "video": 8099,
+    "decision": 8100,
+}
+
+EXT_MODALITIES = {
+    "voxcpm": "tts",
+    "qwen3_tts": "tts",
+    "omnivoice": "tts",
+    "qwen3_asr": "asr",
+    "nemotron_asr": "asr",
+    "cohere_transcribe": "asr",
+    "embedding_gemma2": "embedding",
+    "qwen3_embedding": "embedding",
+    "qwen3_reranker": "rerank",
+    "qwen_image_21": "image",
+    "flux_klein": "image",
+    "krea2": "image",
+    "upscale": "image",
+    "unlimited_svg": "image",
+    "minimax_h3": "video",
+    "pplx_decider": "decision",
+}
+
+
+def _infer_modality(extension: str, model_id: str) -> str:
+    ext = (extension or "").strip().lower()
+    if ext in EXT_MODALITIES:
+        return EXT_MODALITIES[ext]
+    hay = f"{ext} {model_id or ''}".lower()
+    if any(k in hay for k in ("tts", "voxcpm", "voice", "speech")):
+        return "tts"
+    if any(k in hay for k in ("asr", "transcribe", "whisper")):
+        return "asr"
+    if "embed" in hay:
+        return "embedding"
+    if "rerank" in hay:
+        return "rerank"
+    if "video" in hay:
+        return "video"
+    if "decider" in hay or "decision" in hay:
+        return "decision"
+    if any(k in hay for k in ("image", "flux", "krea", "upscale", "svg")):
+        return "image"
+    return "llm"
+
+
+def auto_managed_models() -> list[dict]:
+    """Auto-discover installed Gufo store models (installed.json) not already
+    explicitly configured in config.yaml managed:. Each model gets a dedicated
+    per-modality port slot (parallel across modalities, guarded by MemAvailable)."""
+    auto_cfg = CFG.get("auto_managed") or {}
+    if auto_cfg.get("enabled", True) is False:
+        return []
+    models_dir = Path(CFG.get("gufo", {}).get("models_dir", "~/.local/share/gufo/models")).expanduser()
+    inst_path = models_dir / "installed.json"
+    if not inst_path.is_file():
+        return []
+    try:
+        data = json.loads(inst_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    cfg_managed = CFG.get("managed", [])
+    covered_ids: set[str] = set()
+    covered_paths: set[str] = set()
+    used_ids: set[str] = set()
+    used_units: set[str] = set()
+    for e in cfg_managed:
+        if e.get("id"):
+            used_ids.add(e["id"])
+        if e.get("unit"):
+            used_units.add(e["unit"])
+        if e.get("model_install_id"):
+            covered_ids.add(e["model_install_id"])
+        mp = e.get("model_path")
+        if mp:
+            try:
+                covered_paths.add(os.path.realpath(os.path.expanduser(mp)))
+            except OSError:
+                pass
+
+    ports_cfg = dict(DEFAULT_MODALITY_PORTS)
+    ports_cfg.update({str(k): int(v) for k, v in (auto_cfg.get("ports") or {}).items()})
+    host = str(auto_cfg.get("host") or "127.0.0.1")
+    binp = gufo_bin()
+
+    out: list[dict] = []
+    for m in data.get("models", []):
+        mid = str(m.get("id") or "").strip()
+        if not mid or mid in covered_ids:
+            continue
+        mdir = models_dir / mid
+        try:
+            real_mdir = os.path.realpath(str(mdir))
+        except OSError:
+            real_mdir = str(mdir)
+        if real_mdir in covered_paths or not mdir.exists():
+            continue
+
+        ext = str(m.get("extension") or "")
+        modality = _infer_modality(ext, mid)
+        port = int(ports_cfg.get(modality, DEFAULT_MODALITY_PORTS["llm"]))
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", mid).strip("-") or "model"
+        tid = safe if safe not in used_ids else f"store-{safe}"
+        unit = f"gufo-auto-{safe}.service"
+        if unit in used_units:
+            continue
+        used_ids.add(tid)
+        used_units.add(unit)
+
+        args = ["serve", modality]
+        total_bytes = 0
+        has_model_arg = False
+        for comp in m.get("components") or []:
+            opt = str(comp.get("option") or "--model")
+            entry = str(comp.get("entry") or ".")
+            cpath = mdir if entry in ("", ".") else (mdir / entry)
+            args.extend([opt, str(cpath)])
+            if opt in ("--model", "-m"):
+                has_model_arg = True
+            for f in comp.get("files") or []:
+                try:
+                    total_bytes += int(f.get("size") or 0)
+                except (TypeError, ValueError):
+                    pass
+        if not has_model_arg:
+            args.extend(["-m", str(mdir)])
+        args.extend(["--served-model-name", mid, "-i", host, "-p", str(port)])
+
+        disk_gib = round(total_bytes / (1024 ** 3), 1) if total_bytes > 0 else 0.0
+        res_gib = round(max(1.0, disk_gib * 1.15 + 0.5), 1) if disk_gib > 0 else None
+        logf = str(Path.home() / f"gufo-auto-{safe}.log")
+        size_txt = f", {disk_gib} GB" if disk_gib > 0 else ""
+
+        out.append({
+            "id": tid,
+            "label": f"{mid} ({modality}, :{port}, auto)",
+            "unit": unit,
+            "kind": "direct",
+            "bin": binp,
+            "args": args,
+            "modality": modality,
+            "port": port,
+            "host": host,
+            "model_install_id": mid,
+            "model_path": str(mdir),
+            "model_label": f"gufo-store: {mid} ({ext or modality}{size_txt})",
+            "resident_gib": res_gib,
+            "resident_estimated": True,
+            "start_timeout_s": 300,
+            "log": logf,
+            "script_stops": [],
+            "auto_discovered": True,
+            "side_effects": [
+                f"Parallel {modality} slot on :{port} — stops no other units; guarded by live MemAvailable OOM check",
+                f"Truncates ~/gufo-auto-{safe}.log on start",
+            ],
+        })
+    return out
+
+
+def all_managed() -> list[dict]:
+    return list(CFG.get("managed", [])) + auto_managed_models()
+
+
 def managed_by_id(target: str) -> dict | None:
-    for e in CFG.get("managed", []):
+    for e in all_managed():
         if e["id"] == target:
             return e
     return None
@@ -1110,7 +1282,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             res["warnings"].append(s)
         if entry.get("note"):
             res["warnings"].append(msg("note", lang, note=entry["note"]))
-        active_other = [m["unit"] for m in CFG.get("managed", [])
+        active_other = [m["unit"] for m in all_managed()
                         if m.get("unit") and m["unit"] != entry.get("unit")
                         and unit_state(m["unit"]).get("ActiveState") in ("active", "activating")]
         hb, hw = _headroom_check(entry_eff, mem_info(), active_other, lang)
@@ -1427,6 +1599,12 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                 else:
                     unit = Path(entry["unit"]).stem
                     logf = entry.get("log") or str(BASE / f"{unit}.log")
+                    try:
+                        Path(logf).parent.mkdir(parents=True, exist_ok=True)
+                        open(logf, "w", encoding="utf-8").close()
+                    except OSError:
+                        pass
+                    run(["systemctl", "--user", "reset-failed", f"{unit}.service"], timeout=15)
                     cmd = ["systemd-run", "--user", f"--unit={unit}",
                            f"--description=Gufo Control: {entry.get('label', target)}",
                            "--property=Restart=on-failure", "--property=RestartSec=3",
@@ -1643,7 +1821,7 @@ def build_status() -> dict:
     disk, d_loading = cached("disk", 600, scan_disk)
     disc_u, u_loading = cached("discovered_units", 60, list_units_gufo)
 
-    managed_list = CFG.get("managed", [])
+    managed_list = all_managed()
     readonly_list = CFG.get("readonly", [])
     units: dict = {}
     for e in managed_list:
@@ -1652,6 +1830,8 @@ def build_status() -> dict:
                             "port": e.get("port"), "model_label": e.get("model_label"),
                             "resident_gib": e.get("resident_gib"),
                             "resident_estimated": e.get("resident_estimated", True),
+                            "auto_discovered": bool(e.get("auto_discovered")),
+                            "modality": e.get("modality"),
                             "note": e.get("note")}
     for e in readonly_list:
         units[e["unit"]] = {"unit": e["unit"], "id": e.get("id"), "managed": False,
@@ -1824,7 +2004,7 @@ class Handler(BaseHTTPRequestHandler):
             unit = src[5:]
             if not UNIT_RE.match(unit):
                 return None
-            for e in CFG.get("managed", []) + CFG.get("readonly", []):
+            for e in all_managed() + CFG.get("readonly", []):
                 if e["unit"] == unit and e.get("log"):
                     return e["log"]
             with HEALTH_LOCK:
