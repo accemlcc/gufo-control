@@ -721,14 +721,16 @@ def collect_extensions() -> dict:
     release. Merge across all relevant binaries (release + script GUFO_Bins +
     collect_versions); priority installed > built-in > registry.
     installed = only [installed] lines (ground truth: installed.json)."""
-    bins = [gufo_bin()] + _script_bins()
+    primary_bin = gufo_bin()
+    bins = [primary_bin] + _script_bins()
     for b in (collect_versions_cached() or {}).get("binaries", []):
         if b["path"] not in bins:
             bins.append(b["path"])
     bins = bins[:12]
     merged: dict = {}
     errors = []
-    for binp in bins:
+    for idx, binp in enumerate(bins):
+        is_primary = (idx == 0)
         rc, out, err = run([binp, "extension", "list"], timeout=60)
         rows = _parse_ext_list(out)
         if rc != 0 and not rows:
@@ -737,9 +739,12 @@ def collect_extensions() -> dict:
         for r in rows:
             e = merged.setdefault(r["name"], {"desc": r["desc"], "installed": False,
                                                "builtin": False, "needs_update": False,
-                                               "incompat": False, "inst_ver": None,
-                                               "bin_ver": None, "reg_ver": None,
-                                               "newer": None, "note": ""})
+                                               "incompat": False, "primary_incompat": False,
+                                               "incompat_note": "", "primary_ver": None,
+                                               "inst_ver": None, "bin_ver": None,
+                                               "reg_ver": None, "newer": None, "note": ""})
+            if not e["desc"] and r["desc"]:
+                e["desc"] = r["desc"]
             note, ver = r["note"], r["version"]
             if note.startswith("[installed"):
                 e["installed"] = True
@@ -755,14 +760,34 @@ def collect_extensions() -> dict:
                 e["note"] = note
             elif note.startswith("[no reviewed"):
                 e["incompat"] = True
-                e["note"] = e["note"] or note
+                if is_primary:
+                    e["primary_incompat"] = True
+                    e["incompat_note"] = note
+                elif not e["incompat_note"]:
+                    e["incompat_note"] = note
             elif ver and not e["installed"] and not e["builtin"]:
+                if is_primary:
+                    e["primary_ver"] = ver
                 if e["reg_ver"] is None or semver(ver) > semver(e["reg_ver"]):
                     e["reg_ver"] = ver
     rows = []
     for name, e in merged.items():
-        ver = e["inst_ver"] or e["bin_ver"] or e["reg_ver"]
-        incompat = e["incompat"] and not e["installed"] and not e["builtin"]
+        if e["installed"] or e["builtin"]:
+            ver = e["inst_ver"] or e["bin_ver"]
+            incompat = False
+            final_note = e["note"]
+        elif e["primary_ver"] is not None:
+            ver = e["primary_ver"]
+            incompat = False
+            final_note = ""
+        elif e["primary_incompat"]:
+            ver = None
+            incompat = True
+            final_note = e["incompat_note"]
+        else:
+            ver = e["reg_ver"]
+            incompat = e["incompat"] and ver is None
+            final_note = e["incompat_note"] if incompat else e["note"]
         rows.append({
             "name": name, "desc": e["desc"], "version": ver,
             "installed": e["installed"], "builtin": e["builtin"],
@@ -771,7 +796,7 @@ def collect_extensions() -> dict:
             "incompatible": incompat,
             "available": (ver is not None and not e["installed"] and not e["builtin"]
                           and not incompat),
-            "note": e["note"],
+            "note": final_note,
         })
     rows.sort(key=lambda r: r["name"])
     if not rows and errors:
