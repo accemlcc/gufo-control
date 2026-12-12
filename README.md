@@ -40,20 +40,21 @@ Lightweight local web UI (`http://127.0.0.1:8788`) for managing a [Gufo](https:/
 git clone https://github.com/accemlcc/gufo-control.git ~/gufo-control
 cd ~/gufo-control
 
-# 2. Install and start the systemd user service
-#    (automatically creates config.yaml from config.example.yaml and detects your gufo binary)
+# 2. Run the guided installer (first-run wizard: system & port scan,
+#    optional starter model inkling-2-mini / qwen4, optional desktop
+#    app shortcut, systemd user service, and Helper Chat intro)
 ./install.sh
 ```
 
-Open **http://127.0.0.1:8788** in your browser.
+> **Tip:** Re-running `./install.sh` is fast & idempotent (skips the wizard once `config.yaml` exists, and never restarts while a background job is running). Pass `./install.sh --wizard` to run the guided setup again, or `./install.sh --non-interactive` for unattended installs.
 
-To add your own models or existing serve scripts, edit `~/gufo-control/config.yaml` and restart the service:
+Open **http://127.0.0.1:8788** in your browser (or **http://127.0.0.1:8788/?tab=chat&welcome=1** for the Helper Chat introduction).
+
+To add custom models or existing serve scripts, edit `~/gufo-control/config.yaml` and restart the service:
 
 ```bash
 systemctl --user restart gufo-control.service
 ```
-
-> **Note:** `install.sh` is idempotent. Re-running it updates the systemd unit safely and skips restarting if a background job is currently running.
 
 ---
 

@@ -40,21 +40,21 @@ Schlanke lokale Web-Oberfläche (`http://127.0.0.1:8788`) zur Steuerung eines [G
 git clone https://github.com/accemlcc/gufo-control.git ~/gufo-control
 cd ~/gufo-control
 
-# 2. systemd-User-Service installieren und starten
-#    (erstellt beim ersten Lauf automatisch config.yaml aus config.example.yaml
-#     und erkennt ein vorhandenes gufo-Binary automatisch)
+# 2. Geführten Installer starten (Erststart-Assistent: System- & Port-Scan,
+#    optionales Starter-Modell inkling-2-mini / qwen4, optionale Desktop-
+#    Menüverknüpfung, systemd-User-Service & Helper-Chat-Einführung)
 ./install.sh
 ```
 
-Danach **http://127.0.0.1:8788** im Browser öffnen.
+> **Tipp:** Ein erneutes `./install.sh` ist schnell und idempotent (überspringt den Assistenten, sobald `config.yaml` existiert, und startet bei laufenden Jobs nicht neu). Mit `./install.sh --wizard` lässt sich der Assistent jederzeit erneut starten, mit `./install.sh --non-interactive` komplett ohne Rückfragen.
+
+Danach **http://127.0.0.1:8788** im Browser öffnen (oder **http://127.0.0.1:8788/?tab=chat&welcome=1** für die Helper-Chat-Einführung).
 
 Für eigene Modelle oder vorhandene Serve-Skripte einfach `~/gufo-control/config.yaml` anpassen und neu starten:
 
 ```bash
 systemctl --user restart gufo-control.service
 ```
-
-> **Hinweis:** `install.sh` ist idempotent. Ein erneuter Aufruf aktualisiert die systemd-Unit sicher und überspringt den Neustart automatisch, falls gerade ein Job läuft.
 
 ---
 

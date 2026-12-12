@@ -83,6 +83,12 @@ code{background:var(--chip);padding:0 4px;border-radius:4px;font-size:12.5px;whi
 .chatprop .propnew{background:rgba(63,185,80,.12)}
 .chatrow{display:flex;gap:8px;margin-top:10px}
 .chatrow input{flex:1;background:var(--chip);border:1px solid var(--border);border-radius:8px;color:inherit;padding:8px 10px;font:inherit}
+.chatwelcome{border:1px solid #2b456b;background:rgba(31,111,235,.08);border-radius:10px;padding:12px 14px;line-height:1.5}
+.chatwelcome h3{margin:0 0 6px;font-size:14.5px;color:#cfe4ff}
+.chatwelcome p{margin:4px 0;font-size:13px}
+.chatstarters{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.chatstarters button{background:var(--chip);border:1px solid var(--border);border-radius:999px;padding:5px 11px;font-size:12px;cursor:pointer}
+.chatstarters button:hover{border-color:var(--accent);color:#fff}
 </style>
 </head>
 <body>
@@ -563,7 +569,7 @@ $("tabbtn-dash").addEventListener("click",()=>showTab("dash"));
 $("tabbtn-chat").addEventListener("click",()=>showTab("chat"));
 $("chatnew").addEventListener("click",()=>{
   CHAT_SID=""; localStorage.removeItem("gufo-chat-sid");
-  $("chatlog").innerHTML=""; $("chatinput").focus();
+  $("chatlog").innerHTML=""; renderChatWelcome(); $("chatinput").focus();
 });
 $("chatsend").addEventListener("click",chatSend);
 $("chatinput").addEventListener("keydown",e=>{ if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();chatSend();} });
@@ -595,20 +601,65 @@ function chatPropCard(pid, kind, path, reason, oldt, newt){
     try{
       const r=await (await api("/api/chat/apply",{method:"POST",body:JSON.stringify({proposal_id:pid,confirm:true})})).json();
       d.innerHTML='<div class="cbrole">'+esc(r.ok?(LANG==="de"?"Angewendet":"Applied"):(LANG==="de"?"Abgelehnt":"Rejected"))+'</div><div class="muted">'+esc(r.note||r.error||"")+'</div>';
-    }catch(e){ btn.disabled=false; d.querySelector(".muted").textContent=""+e; }
+    }catch(e){
+      btn.disabled=false;
+      let errBox=d.querySelector(".properr");
+      if(!errBox){ errBox=document.createElement("div"); errBox.className="muted properr"; d.appendChild(errBox); }
+      errBox.textContent=""+e;
+    }
   });
   $("chatlog").appendChild(d);
   d.scrollIntoView({block:"nearest"});
 }
+function renderChatWelcome(){
+  if($("chatlog").children.length) return;
+  const de = LANG==="de";
+  const d = document.createElement("div");
+  d.className = "chatwelcome";
+  const starters = de ? [
+    "Was läuft gerade auf meinem System?",
+    "Welche installierten Modelle passen in meinen RAM?",
+    "Wie lade ich mein Starter-Modell sicher?",
+    "Erkläre parallele Ports (LLM, Bild, TTS, ASR)",
+    "Nicht der ganze RAM/VRAM sichtbar? BIOS & Linux-GTT-Tipps"
+  ] : [
+    "What is running on my system right now?",
+    "Which installed models fit into my RAM?",
+    "How do I load my starter model safely?",
+    "Explain parallel modality ports (LLM, image, TTS, ASR)",
+    "Not all RAM/VRAM showing? BIOS & Linux GTT guide"
+  ];
+  d.innerHTML =
+    '<h3>' + esc(de ? "Willkommen bei Gufo Control 👋" : "Welcome to Gufo Control 👋") + '</h3>' +
+    '<p>' + esc(de
+      ? "Ich bin dein lokaler Helper-Chat. Ich kann deinen Live-Status, freien RAM, Logs, Modelle und Konfigurationen lesen — und bei Bedarf Konfig-Änderungen als sicheren Diff-Vorschlag erstellen (nichts wird ohne deinen Klick geändert)."
+      : "I am your local Helper Chat. I can inspect live services, free RAM, logs, models, and configs — and propose safe config/script edits as reviewable diffs (nothing changes without your click).") + '</p>' +
+    '<p class="muted">' + esc(de
+      ? "Tipp: Falls noch kein LLM läuft, wechsle kurz aufs Dashboard und klicke bei einem Modell (z. B. inkling-2-mini oder qwen4) auf Load — danach kannst du mich hier alles fragen."
+      : "Tip: If no LLM is running yet, open the Dashboard tab and click Load on a starter model (e.g. inkling-2-mini or qwen4) — then come right back here and ask anything.") +
+    ' <button id="chatGoDash" style="margin-left:6px;padding:2px 8px;font-size:11.5px">' + esc(de ? "→ Zum Dashboard" : "→ Open Dashboard") + '</button></p>' +
+    '<div class="chatstarters"></div>';
+  const box = d.querySelector(".chatstarters");
+  for(const q of starters){
+    const b = document.createElement("button");
+    b.textContent = q;
+    b.addEventListener("click", ()=>{ $("chatinput").value = q; chatSend(); });
+    box.appendChild(b);
+  }
+  d.querySelector("#chatGoDash").addEventListener("click", ()=>showTab("dash"));
+  $("chatlog").appendChild(d);
+}
 async function chatLoadSession(){
+  const forceWelcome = new URLSearchParams(location.search).get("welcome")==="1";
   try{
     const s=await (await api("/api/chat/sessions")).json();
-    if(s.ok && (s.sessions||[]).length){
+    if(!forceWelcome && s.ok && (s.sessions||[]).length){
       CHAT_SID=s.sessions[0].id; localStorage.setItem("gufo-chat-sid",CHAT_SID);
       const h=await (await api("/api/chat/history?id="+encodeURIComponent(CHAT_SID))).json();
       for(const m of (h.messages||[])) chatBubble(m.role==="user"?"user":"helper", esc(m.content));
     }
-  }catch(e){/* keine Sessions */}
+  }catch(e){/* no sessions yet */}
+  if(!$("chatlog").children.length) renderChatWelcome();
 }
 async function chatSend(){
   const inp=$("chatinput"); const text=(inp.value||"").trim();
@@ -652,6 +703,7 @@ async function chatSend(){
 applyLang();
 refresh();
 setInterval(refresh,3000);
+if(new URLSearchParams(location.search).get("tab")==="chat") showTab("chat");
 setInterval(loadLog,5000);
 loadLog();
 </script>

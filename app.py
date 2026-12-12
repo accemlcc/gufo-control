@@ -437,6 +437,8 @@ def reload_config() -> None:
     HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
     RESERVE_GIB = float(RES.get("reserve_gib", 8))
     VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+    with _HELPER_PICK_LOCK:
+        _HELPER_PICK.clear()
 
 
 def gufo_bin() -> str:
@@ -2083,13 +2085,24 @@ def _tool_gufo_script(args) -> str:
 
 
 def _log_path_mod(src: str):
-    if src.startswith("control"):
+    if src == "control" or src == "control.log":
         return LOG_PATH
     if src.startswith("job:"):
         with JOBS_LOCK:
             j = JOBS.get(src[4:])
         return Path(j["log"]) if j and j.get("log") else None
-    stem = Path(src.removeprefix("unit:")).stem
+    raw_u = src.removeprefix("unit:")
+    unit = raw_u if raw_u.endswith(".service") else (raw_u + ".service")
+    if not UNIT_RE.match(unit):
+        return None
+    for e in all_managed() + CFG.get("readonly", []):
+        if e.get("unit") == unit and e.get("log"):
+            return Path(e["log"]).expanduser()
+    with HEALTH_LOCK:
+        known_units = {u["unit"] for u in LAST_UNITS}
+    if unit not in known_units:
+        return None
+    stem = Path(unit).stem
     for c in (Path.home() / f"gufo-{stem}.log", Path.home() / f"{stem}.log"):
         if c.is_file():
             return c
@@ -2218,9 +2231,13 @@ def _helper_prompt(lang: str) -> str:
             f"loopback-only) for the gufo serve stack on this host. Reply in "
             f"{'German' if lang == 'de' else 'English'}.\n"
             f"Current facts: gufo binary {gufo_bin()}; headroom factor {HEADROOM_FACTOR}, "
-            f"reserve {RESERVE_GIB} GiB; RAM free {res.get('mem', {}).get('available_gib')} GiB; "
+            f"reserve {RESERVE_GIB} GiB; RAM free {res.get('mem', {}).get('mem_available_gib')} GiB; "
             f"GPU {res.get('vram_pct')}%; helper endpoints: {eps}.\n"
             f"Managed models:\n" + "\n".join(man) + "\n"
+            "STRIX HALO RAM/VRAM & BIOS REFERENCE (verified facts):\n"
+            "- Direct reboot into UEFI/BIOS without key-mashing: Linux: `systemctl reboot --firmware-setup` | Windows (Admin terminal): `shutdown /r /fw /t 0`.\n"
+            "- On Linux (recommended for Gufo): keep BIOS UMA frame buffer small (e.g. 512 MB–4 GB) and raise Linux GTT via kernel parameters (`amdgpu.gttsize` / `ttm.pages_limit`, run `gufo diagnose` to see exact recommended values). That lets Gufo dynamically use ~90–95% of Unified Memory while keeping full RAM for normal apps when idle.\n"
+            "- On Windows / dual-boot: Windows WDDM caps shared GPU memory at 50% unless you raise BIOS UMA (e.g. 64–96 GB), which permanently hides that RAM from the OS — dual-boot users should watch out for that trade-off (Gufo Control itself runs on Linux `systemd --user`).\n"
             "RULES:\n"
             "1. Answer ONLY from tool results (gufo_status, gufo_dryrun, gufo_config, gufo_script, "
             "gufo_log, gufo_models, gufo_extensions). Never guess; call a tool or say unknown.\n"
@@ -2335,7 +2352,8 @@ def chat_turn(sid: str, text: str, lang: str, emit) -> None:
                     res = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
                     note_error(f"chat tool {name}: {exc}")
             emit({"ev": "toolres", "name": name,
-                  "ok": not res.startswith('{"error"'), "result": res[:1500]})
+                  "ok": not res.startswith('{"error"'),
+                  "result": res if name == "gufo_propose" else res[:1500]})
             msgs.append({"role": "tool", "tool_call_id": tc.get("id"), "content": res})
     if final:
         _chat_append(sid, "assistant", final)
@@ -2368,9 +2386,25 @@ def apply_proposal(pid: str, lang: str) -> dict:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         if p["old"] not in txt:
             return {"ok": False, "error": msg("prop-old-missing", lang)}
+        new_txt = txt.replace(p["old"], p["new"], 1)
+        if p["kind"] == "config":
+            try:
+                parsed = yaml.safe_load(new_txt)
+                if not isinstance(parsed, dict):
+                    return {"ok": False, "error": "Proposed config.yaml did not parse as a YAML mapping"}
+            except yaml.YAMLError as exc:
+                return {"ok": False, "error": f"Proposed config.yaml has invalid YAML: {exc}"}
+        elif p["kind"] == "script":
+            try:
+                chk = subprocess.run(["bash", "-n"], input=new_txt, capture_output=True, text=True, timeout=10)
+                if chk.returncode != 0:
+                    err_s = (chk.stderr or chk.stdout or "").strip()[:240]
+                    return {"ok": False, "error": f"Proposed script failed bash -n syntax check: {err_s}"}
+            except OSError:
+                pass
         bak = path.with_name(path.name + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
         bak.write_text(txt, encoding="utf-8")
-        path.write_text(txt.replace(p["old"], p["new"], 1), encoding="utf-8")
+        path.write_text(new_txt, encoding="utf-8")
         p["used"] = True
         kind, ppath = p["kind"], str(path)
     if kind == "config":
