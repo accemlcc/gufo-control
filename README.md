@@ -158,8 +158,10 @@ README.md / README.de.md        Documentation (English / German)
 
 Tab **Chat**: an LLM assistant that knows this stack inside-out. Tools are
 read-only (live status, dry-run, config.yaml, managed serve scripts, logs,
-models, extensions); config/script changes exist only as proposals (diff →
-confirm in the UI → timestamped backup; config.yaml hot-reloads). The helper
+models, extensions, plus Hugging Face model card / `config.json` lookup via
+`gufo_hf_model` to verify native context length, YaRN, and sampling defaults);
+config/script changes exist only as proposals (diff → confirm in the UI →
+YAML/bash syntax check → timestamped backup; config.yaml hot-reloads). The helper
 never starts or stops units itself — that stays on the existing
 Dry-Run → Confirm → Acknowledge flow. Endpoints (OpenAI-compatible, first
 reachable wins) are configured under `helper:` in `config.yaml`: local

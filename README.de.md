@@ -158,9 +158,11 @@ README.md / README.de.md        Dokumentation (Englisch / Deutsch)
 
 Tab **Chat**: LLM-Assistent, der den Stack in- und auswendig kennt. Tools nur
 lesend (Live-Status, Dry-Run, config.yaml, verwaltete Serve-Skripte, Logs,
-Modelle, Extensions); Config-/Skript-Änderungen existieren nur als Vorschläge
-(Diff → Bestätigung im UI → Backup mit Zeitstempel; config.yaml wird
-hot-reloadet). Der Helper startet/stoppt keine Units selbst — das bleibt beim
+Modelle, Extensions sowie Hugging-Face-Modellkarten- & `config.json`-Abruf per
+`gufo_hf_model`, um natives Kontextfenster, YaRN und Sampling-Empfehlungen zu
+prüfen); Config-/Skript-Änderungen existieren nur als Vorschläge (Diff →
+Bestätigung im UI → YAML/Bash-Syntaxprüfung → Backup mit Zeitstempel;
+config.yaml wird hot-reloadet). Der Helper startet/stoppt keine Units selbst — das bleibt beim
 bestehenden Dry-Run → Confirm → Acknowledge. Endpunkte (OpenAI-kompatibel,
 erster erreichbarer gewinnt) unter `helper:` in `config.yaml`: erst lokales
 `gufo serve` (:8101), dann externer Fallback. Sessions persistent als JSONL

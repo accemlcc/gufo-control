@@ -31,7 +31,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import yaml
@@ -2130,6 +2130,115 @@ def _tool_gufo_extensions(_args) -> str:
     return json.dumps(keep, ensure_ascii=False)[:6000]
 
 
+def _hf_resolve_repo(repo_or_id: str) -> str:
+    """Resolve a Hugging Face repo id (org/model) from a direct repo name, URL,
+    local gufo-store model id (installed.json), or a HF search query."""
+    s = (repo_or_id or "").strip()
+    if s.startswith("https://huggingface.co/"):
+        s = s[len("https://huggingface.co/"):].strip("/")
+        parts = s.split("/")
+        if len(parts) >= 2:
+            s = f"{parts[0]}/{parts[1]}"
+    if "/" not in s and s:
+        inst = Path(CFG.get("gufo", {}).get("models_dir", "~/.local/share/gufo/models")).expanduser() / "installed.json"
+        if inst.is_file():
+            try:
+                data = json.loads(inst.read_text(encoding="utf-8"))
+                for m in data.get("models", []):
+                    if m.get("id") == s:
+                        for c in m.get("components") or []:
+                            if c.get("repo"):
+                                return str(c["repo"])
+            except (OSError, ValueError):
+                pass
+    if "/" in s and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", s):
+        return s
+    if not s:
+        return ""
+    q = urlencode({"search": s, "limit": "3", "sort": "downloads", "direction": "-1"})
+    req = Request(f"https://huggingface.co/api/models?{q}",
+                  headers={"User-Agent": f"gufo-control/{APP_VERSION}", "Accept": "application/json"})
+    with urlopen(req, timeout=10) as r:
+        hits = json.loads(r.read(65536).decode("utf-8", "replace"))
+    if isinstance(hits, list) and hits and isinstance(hits[0], dict) and hits[0].get("id"):
+        return str(hits[0]["id"])
+    return ""
+
+
+def _hf_fetch_text(url: str, max_bytes: int = 131072) -> str:
+    if not url.startswith("https://huggingface.co/"):
+        raise ValueError("URL blocked by domain whitelist")
+    req = Request(url, headers={"User-Agent": f"gufo-control/{APP_VERSION}"})
+    with urlopen(req, timeout=12) as r:
+        return r.read(max_bytes).decode("utf-8", "replace")
+
+
+def _tool_gufo_hf_model(args) -> str:
+    """Fetch a Hugging Face model card (README.md), config.json, generation_config.json,
+    or model metadata (strictly whitelisted to https://huggingface.co/)."""
+    raw = str(args.get("repo") or args.get("model") or "").strip()
+    which = str(args.get("file") or "readme").strip().lower()
+    if not raw:
+        return json.dumps({"error": "pass 'repo' (e.g. 'org/model', a HF URL, or an installed gufo-store model id)"})
+    try:
+        repo = _hf_resolve_repo(raw)
+    except (HTTPError, URLError, OSError, ValueError) as exc:
+        return json.dumps({"error": f"HF search failed: {type(exc).__name__}: {exc}"})
+    if not repo or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+        return json.dumps({"error": f"could not resolve Hugging Face repo for {raw!r}"})
+
+    file_map = {
+        "readme": f"https://huggingface.co/{repo}/raw/main/README.md",
+        "config": f"https://huggingface.co/{repo}/raw/main/config.json",
+        "generation_config": f"https://huggingface.co/{repo}/raw/main/generation_config.json",
+        "info": f"https://huggingface.co/api/models/{repo}",
+    }
+    url = file_map.get(which)
+    if not url:
+        return json.dumps({"error": "file must be one of: readme, config, generation_config, info"})
+
+    try:
+        txt = _hf_fetch_text(url)
+    except HTTPError as exc:
+        if exc.code == 404 and which in ("config", "generation_config"):
+            # GGUF repos often lack config.json; fall back to HF API metadata + README hint
+            try:
+                meta = json.loads(_hf_fetch_text(file_map["info"]))
+                base = (meta.get("cardData") or {}).get("base_model")
+                return json.dumps({
+                    "repo": repo, "note": f"{which} not present in {repo} (HTTP 404)",
+                    "base_model": base, "tags": (meta.get("tags") or [])[:20],
+                    "gguf": meta.get("gguf"),
+                }, ensure_ascii=False)[:6000]
+            except (HTTPError, URLError, OSError, ValueError):
+                pass
+        return json.dumps({"error": f"HTTP {exc.code} fetching {url}"})
+    except (URLError, OSError, ValueError) as exc:
+        return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+
+    if which == "info":
+        try:
+            meta = json.loads(txt)
+            keep = {k: meta.get(k) for k in ("id", "pipeline_tag", "tags", "cardData", "gguf", "config")
+                    if meta.get(k) is not None}
+            return json.dumps(keep, ensure_ascii=False)[:6000]
+        except ValueError:
+            return txt[:6000]
+
+    if which == "readme" and len(txt) > 5800:
+        # Keep top of model card + any matching section mentioning context/yarn/temperature/sampling
+        head = txt[:3200]
+        extra = []
+        for m in re.finditer(r"(?im)^#{1,4}\s+.*(?:context|yarn|rope|temp|sampl|recommend|usage|setting|param).*$", txt):
+            if m.start() >= 3000:
+                extra.append(txt[m.start():m.start() + 900])
+                if sum(len(x) for x in extra) > 2400:
+                    break
+        body = head + ("\n\n[... relevant sections ...]\n" + "\n---\n".join(extra) if extra else "\n[... truncated ...]")
+        return f"# Hugging Face {repo} ({which})\n" + body[:5900]
+    return f"# Hugging Face {repo} ({which})\n" + txt[:5900]
+
+
 def _tool_gufo_propose(args) -> str:
     kind = str(args.get("kind") or "")
     old = str(args.get("old") or "")
@@ -2186,6 +2295,11 @@ CHAT_TOOLS = {
                  {"src": ("string", True), "n": ("number", False)}),
     "gufo_models": ("Installed gufo-store models.", {}),
     "gufo_extensions": ("Installed/available extensions with install status.", {}),
+    "gufo_hf_model": ("Fetch official Hugging Face model card (README.md), config.json, generation_config.json, "
+                      "or API metadata (strictly https://huggingface.co/) to verify native context length, "
+                      "YaRN/RoPE scaling, and recommended sampling parameters (temperature, top_p, presence_penalty). "
+                      "Accepts 'org/model', a HF URL, a search query, or an installed gufo-store model id.",
+                      {"repo": ("string", True), "file": ("string", False)}),
     "gufo_propose": ("Propose a verbatim old->new replacement in config.yaml or a managed serve script; "
                      "the user confirms in the UI. Nothing is written yet. For kind=script pass name "
                      "(model id) or path; if omitted, the single managed script containing old verbatim is used.",
@@ -2202,6 +2316,7 @@ _CHAT_TOOL_FN = {
     "gufo_log": _tool_gufo_log,
     "gufo_models": _tool_gufo_models,
     "gufo_extensions": _tool_gufo_extensions,
+    "gufo_hf_model": _tool_gufo_hf_model,
     "gufo_propose": _tool_gufo_propose,
 }
 
@@ -2240,7 +2355,9 @@ def _helper_prompt(lang: str) -> str:
             "- On Windows / dual-boot: Windows WDDM caps shared GPU memory at 50% unless you raise BIOS UMA (e.g. 64–96 GB), which permanently hides that RAM from the OS — dual-boot users should watch out for that trade-off (Gufo Control itself runs on Linux `systemd --user`).\n"
             "RULES:\n"
             "1. Answer ONLY from tool results (gufo_status, gufo_dryrun, gufo_config, gufo_script, "
-            "gufo_log, gufo_models, gufo_extensions). Never guess; call a tool or say unknown.\n"
+            "gufo_log, gufo_models, gufo_extensions, gufo_hf_model) or the verified facts above. Never guess; "
+            "when checking native context limits, YaRN/RoPE scaling, or recommended sampling params (temp, top_p, "
+            "presence_penalty), call gufo_hf_model on the model's Hugging Face card/config first.\n"
             "2. You cannot start/stop units or install anything yourself - those run through the "
             "existing Dry-Run -> Confirm -> Acknowledge flow in the UI. Explain and point the user "
             "to the card.\n"
