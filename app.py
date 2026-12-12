@@ -2201,10 +2201,15 @@ def _tool_gufo_hf_model(args) -> str:
         txt = _hf_fetch_text(url)
     except HTTPError as exc:
         if exc.code == 404 and which in ("config", "generation_config"):
-            # GGUF repos often lack config.json; fall back to HF API metadata + README hint
+            # GGUF repos often lack config.json; auto-follow upstream base_model if declared
             try:
                 meta = json.loads(_hf_fetch_text(file_map["info"]))
                 base = (meta.get("cardData") or {}).get("base_model")
+                base_repo = base[0] if isinstance(base, list) and base else (base if isinstance(base, str) else "")
+                if base_repo and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", base_repo):
+                    fname = "config.json" if which == "config" else "generation_config.json"
+                    btxt = _hf_fetch_text(f"https://huggingface.co/{base_repo}/raw/main/{fname}")
+                    return f"# Hugging Face {base_repo} ({which}, via base_model of {repo})\n" + btxt[:5800]
                 return json.dumps({
                     "repo": repo, "note": f"{which} not present in {repo} (HTTP 404)",
                     "base_model": base, "tags": (meta.get("tags") or [])[:20],
