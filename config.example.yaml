@@ -147,3 +147,19 @@ readonly:
   - unit: gufo-image-studio.service
     label: "Gufo Image Studio UI (:8787), read-only"
     port: 8787
+
+# Chat helper (Chat tab): OpenAI-compatible endpoints, first reachable wins
+# (probe /v1/models, cached 30 s). Local gufo serve first, external fallback.
+# Helper tools are read-only; config/script changes go through gufo_propose
+# -> UI confirmation -> backup + hot reload (config.yaml only).
+helper:
+  enabled: true
+  endpoints:
+    - name: local
+      base_url: "http://127.0.0.1:8101"
+      model: ""            # empty = first model from /v1/models
+    - name: external
+      base_url: "http://192.168.0.61:8354"
+      model: "Qwen4 35B-A3B"   # adjust to your fallback endpoint
+  max_tool_rounds: 6
+  llm_timeout_s: 90

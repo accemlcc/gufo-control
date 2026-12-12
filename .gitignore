@@ -4,6 +4,7 @@ config.yaml
 # runtime artifacts
 control.log
 jobs/
+chat/
 __pycache__/
 *.pyc
 

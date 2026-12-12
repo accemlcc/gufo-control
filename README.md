@@ -153,6 +153,18 @@ gufo-control.service.template   systemd user unit template
 README.md / README.de.md        Documentation (English / German)
 ```
 
+## Helper Chat
+
+Tab **Chat**: an LLM assistant that knows this stack inside-out. Tools are
+read-only (live status, dry-run, config.yaml, managed serve scripts, logs,
+models, extensions); config/script changes exist only as proposals (diff →
+confirm in the UI → timestamped backup; config.yaml hot-reloads). The helper
+never starts or stops units itself — that stays on the existing
+Dry-Run → Confirm → Acknowledge flow. Endpoints (OpenAI-compatible, first
+reachable wins) are configured under `helper:` in `config.yaml`: local
+`gufo serve` (:8101) first, external fallback second. Sessions persist as
+JSONL under `~/gufo-control/chat/` (git-ignored).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

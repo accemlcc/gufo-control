@@ -67,6 +67,22 @@ code{background:var(--chip);padding:0 4px;border-radius:4px;font-size:12.5px;whi
 .chip{display:inline-block;background:var(--chip);border:1px solid var(--border);border-radius:6px;padding:2px 8px;margin:2px 6px 2px 0;font-size:12.5px;white-space:nowrap}
 .chip .muted{font-size:11.5px}
 .b-auto{background:#18273c;color:#93c5fd;border:1px solid #2b456b}
+#tabs{display:flex;gap:6px;margin:8px 0}
+.tabbtn{background:var(--chip);border:1px solid var(--border);color:inherit;padding:6px 14px;border-radius:8px;cursor:pointer;font:inherit}
+.tabbtn.on{background:var(--accent);border-color:var(--accent);color:#fff}
+#chatlog{display:flex;flex-direction:column;gap:8px;max-height:62vh;overflow-y:auto;padding:6px 2px}
+.cb{border:1px solid var(--border);border-radius:8px;padding:8px 10px;max-width:92%}
+.cb.user{align-self:flex-end;background:rgba(31,111,235,.12)}
+.cb.helper{align-self:flex-start;background:var(--chip)}
+.cbrole{font-size:11px;opacity:.7;margin-bottom:4px}
+.cbtext{white-space:pre-wrap;word-break:break-word}
+.chattool{font-size:12px;opacity:.85}
+.chatprop{border:1px solid var(--accent);border-radius:8px;padding:8px 10px}
+.chatprop pre{max-height:160px;overflow:auto;font-size:12px;margin:6px 0;white-space:pre-wrap}
+.chatprop .propold{background:rgba(248,81,73,.12)}
+.chatprop .propnew{background:rgba(63,185,80,.12)}
+.chatrow{display:flex;gap:8px;margin-top:10px}
+.chatrow input{flex:1;background:var(--chip);border:1px solid var(--border);border-radius:8px;color:inherit;padding:8px 10px;font:inherit}
 </style>
 </head>
 <body>
@@ -78,8 +94,13 @@ code{background:var(--chip);padding:0 4px;border-radius:4px;font-size:12.5px;whi
   <span class="muted" id="ts"></span>
   <button id="langbtn" title="Language / Sprache" style="margin-left:auto">DE</button>
 </header>
+<nav id="tabs">
+  <button id="tabbtn-dash" class="tabbtn on">Dashboard</button>
+  <button id="tabbtn-chat" class="tabbtn">Chat</button>
+</nav>
 <div class="errors" id="errors"></div>
 <main>
+<div id="tab-dash">
   <div class="pair">
     <section class="card" id="sec-res"><h2 id="h-res">Resources</h2><div id="res"></div></section>
     <section class="card" id="sec-upd"><h2 id="h-upd">gufo update</h2><div id="upd"></div></section>
@@ -90,6 +111,18 @@ code{background:var(--chip);padding:0 4px;border-radius:4px;font-size:12.5px;whi
   <section class="card wide"><h2><span id="h-ext">Extensions</span> <span class="muted" id="ext-meta"></span></h2><div id="ext"></div></section>
   <section class="card wide"><h2><span id="h-log">Log</span> <select id="logsrc"></select> <button id="logrefresh">refresh</button></h2><pre id="logpane">–</pre></section>
   <section class="card wide"><h2 id="h-jobs">Jobs &amp; actions (latest)</h2><div id="jobs"></div><pre id="eventpane" style="max-height:160px"></pre></section>
+  </div>
+  <div id="tab-chat" hidden>
+    <section class="card wide">
+      <h2><span id="h-chat">Helper Chat</span>
+        <button id="chatnew" style="margin-left:auto">new chat</button></h2>
+      <div id="chatlog"></div>
+      <div class="chatrow">
+        <input id="chatinput" type="text" placeholder="Ask the helper…" />
+        <button id="chatsend" class="primary">send</button>
+      </div>
+    </section>
+  </div>
 </main>
 <div id="modal-root"></div>
 
@@ -197,6 +230,14 @@ function applyLang() {
   $("h-log").textContent = "Log";
   $("h-jobs").textContent = LANG === "en" ? "Jobs & actions (latest)" : "Jobs & Aktionen (letzte)";
   $("logrefresh").textContent = t("log_refresh");
+  $("tabbtn-dash").textContent = "Dashboard";
+  $("tabbtn-chat").textContent = "Chat";
+  $("h-chat").textContent = LANG === "en" ? "Helper Chat" : "Helper-Chat";
+  $("chatnew").textContent = LANG === "en" ? "new chat" : "neuer Chat";
+  $("chatsend").textContent = LANG === "en" ? "send" : "senden";
+  $("chatinput").placeholder = LANG === "en"
+    ? "Ask the helper about models, units, configs…"
+    : "Frag den Helper zu Modellen, Units, Configs…";
 }
 function api(path, opts) {
   return fetch(path, Object.assign({}, opts, {
@@ -505,6 +546,107 @@ async function refresh(){
     renderAll();
   }catch(e){
     $("errors").innerHTML='<div class="card"><b>'+t("conn_fail")+'</b> '+esc(e)+'</div>';
+  }
+}
+
+// --- Helper chat -----------------------------------------------------------
+let CHAT_SID = localStorage.getItem("gufo-chat-sid") || "";
+function showTab(name){
+  const dash = name === "dash";
+  $("tab-dash").hidden = !dash;
+  $("tab-chat").hidden = dash;
+  $("tabbtn-dash").classList.toggle("on", dash);
+  $("tabbtn-chat").classList.toggle("on", !dash);
+  if(!dash && !CHAT_SID) chatLoadSession();
+}
+$("tabbtn-dash").addEventListener("click",()=>showTab("dash"));
+$("tabbtn-chat").addEventListener("click",()=>showTab("chat"));
+$("chatnew").addEventListener("click",()=>{
+  CHAT_SID=""; localStorage.removeItem("gufo-chat-sid");
+  $("chatlog").innerHTML=""; $("chatinput").focus();
+});
+$("chatsend").addEventListener("click",chatSend);
+$("chatinput").addEventListener("keydown",e=>{ if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();chatSend();} });
+function chatBubble(role, html){
+  const d=document.createElement("div");
+  d.className="cb "+role;
+  d.innerHTML='<div class="cbrole">'+esc(role==="user"?(LANG==="de"?"Du":"You"):"Helper")+'</div><div class="cbtext"></div>';
+  d.querySelector(".cbtext").innerHTML=html;
+  $("chatlog").appendChild(d);
+  d.scrollIntoView({block:"nearest"});
+  return d.querySelector(".cbtext");
+}
+function chatChip(name, args){
+  const d=document.createElement("div");
+  d.className="chattool";
+  d.innerHTML='<span class="chip">tool: '+esc(name)+'</span> <span class="muted">'+esc(JSON.stringify(args||{}))+'</span>';
+  $("chatlog").appendChild(d);
+  d.scrollIntoView({block:"nearest"});
+}
+function chatPropCard(pid, kind, path, reason, oldt, newt){
+  const d=document.createElement("div");
+  d.className="chatprop";
+  d.innerHTML='<div class="cbrole">'+esc(LANG==="de"?"Config-Vorschlag":"Config proposal")+' — '+esc(path)+'</div>'+
+    (reason?'<div class="muted">'+esc(reason)+'</div>':'')+
+    '<pre class="propold">'+esc(oldt)+'</pre><pre class="propnew">'+esc(newt)+'</pre>'+
+    '<button class="primary propapply">'+esc(LANG==="de"?"Übernehmen":"Apply")+'</button>';
+  d.querySelector(".propapply").addEventListener("click", async ()=>{
+    const btn=d.querySelector(".propapply"); btn.disabled=true;
+    try{
+      const r=await (await api("/api/chat/apply",{method:"POST",body:JSON.stringify({proposal_id:pid,confirm:true})})).json();
+      d.innerHTML='<div class="cbrole">'+esc(r.ok?(LANG==="de"?"Angewendet":"Applied"):(LANG==="de"?"Abgelehnt":"Rejected"))+'</div><div class="muted">'+esc(r.note||r.error||"")+'</div>';
+    }catch(e){ btn.disabled=false; d.querySelector(".muted").textContent=""+e; }
+  });
+  $("chatlog").appendChild(d);
+  d.scrollIntoView({block:"nearest"});
+}
+async function chatLoadSession(){
+  try{
+    const s=await (await api("/api/chat/sessions")).json();
+    if(s.ok && (s.sessions||[]).length){
+      CHAT_SID=s.sessions[0].id; localStorage.setItem("gufo-chat-sid",CHAT_SID);
+      const h=await (await api("/api/chat/history?id="+encodeURIComponent(CHAT_SID))).json();
+      for(const m of (h.messages||[])) chatBubble(m.role==="user"?"user":"helper", esc(m.content));
+    }
+  }catch(e){/* keine Sessions */}
+}
+async function chatSend(){
+  const inp=$("chatinput"); const text=(inp.value||"").trim();
+  if(!text) return; inp.value="";
+  chatBubble("user", esc(text));
+  let resp;
+  try{
+    resp=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json","X-Gufo-Lang":LANG},
+                                  body:JSON.stringify({message:text,session_id:CHAT_SID})});
+  }catch(e){ chatBubble("helper", esc(t("conn_fail"))+" "+esc(e)); return; }
+  if(!resp.ok || !resp.body){ chatBubble("helper", "HTTP "+resp.status); return; }
+  const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf=""; let cur=null;
+  for(;;){
+    const {done,value}=await reader.read(); if(done) break;
+    buf+=dec.decode(value,{stream:true});
+    let i;
+    while((i=buf.indexOf("\n\n"))>=0){
+      const chunk=buf.slice(0,i); buf=buf.slice(i+2);
+      const line=chunk.startsWith("data: ")?chunk.slice(6):chunk;
+      if(!line.trim()) continue;
+      let ev; try{ ev=JSON.parse(line); }catch(e){ continue; }
+      if(ev.ev==="delta"){
+        if(!cur) cur=chatBubble("helper","");
+        cur.textContent+=ev.text;
+      } else if(ev.ev==="tool"){ cur=null; chatChip(ev.name, ev.args); }
+      else if(ev.ev==="toolres"){
+        cur=null;
+        if(ev.name==="gufo_propose"){
+          try{
+            const p=JSON.parse(ev.result);
+            if(p.proposal_id) chatPropCard(p.proposal_id,p.kind,p.path,p.reason,p.old,p.new);
+            else chatBubble("helper", esc("gufo_propose: "+(p.error||"?")));
+          }catch(e){ chatBubble("helper", esc(ev.result||"")); }
+        }
+      }
+      else if(ev.ev==="error"){ cur=null; chatBubble("helper", "⚠ "+esc(ev.error||"")); }
+      else if(ev.ev==="done"){ CHAT_SID=ev.session; localStorage.setItem("gufo-chat-sid",CHAT_SID); cur=null; }
+    }
   }
 }
 applyLang();

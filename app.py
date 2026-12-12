@@ -207,6 +207,25 @@ MSG = {
     "checkout-missing": {
         "en": "gufo git checkout not found: {path} (configure gufo.checkout in config.yaml)",
         "de": "gufo-Git-Checkout nicht gefunden: {path} (gufo.checkout in config.yaml konfigurieren)"},
+    "chat-disabled": {"en": "Chat helper is disabled (helper.enabled: false in config.yaml)",
+                      "de": "Chat-Helper ist deaktiviert (helper.enabled: false in config.yaml)"},
+    "http-chat-empty": {"en": "Empty chat message", "de": "Leere Chat-Nachricht"},
+    "http-chat-bad-sid": {"en": "Invalid chat session id", "de": "Ungültige Chat-Session-ID"},
+    "chat-llm-fail": {"en": "Chat failed: {err}", "de": "Chat fehlgeschlagen: {err}"},
+    "helper-no-endpoint": {
+        "en": ("No reachable LLM endpoint for the chat helper (helper.endpoints in "
+               "config.yaml; local gufo :8101 or configured fallback)"),
+        "de": ("Kein erreichbarer LLM-Endpunkt für den Chat-Helper (helper.endpoints in "
+               "config.yaml; lokales gufo :8101 oder konfigurierter Fallback)")},
+    "prop-gone": {"en": "Proposal expired or already applied",
+                  "de": "Vorschlag abgelaufen oder bereits angewendet"},
+    "prop-old-missing": {
+        "en": ("Proposal target text no longer present - file changed; ask the helper again"),
+        "de": ("Zieltext des Vorschlags nicht mehr vorhanden - Datei geändert; Helper neu fragen")},
+    "prop-applied-config": {"en": "Applied (config.yaml, backup {bak}); config hot-reloaded",
+                            "de": "Angewendet (config.yaml, Backup {bak}); Config hot-reloadet"},
+    "prop-applied-script": {"en": "Applied ({path}, backup {bak}); effective on the next load",
+                            "de": "Angewendet ({path}, Backup {bak}); wirksam beim nächsten Load"},
     "dirty": {
         "en": ("Checkout {path} has local changes (git status not empty) — checkout would "
                "endanger them; resolve manually first"),
@@ -400,6 +419,24 @@ RES = CFG.get("resources", {})
 HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
 RESERVE_GIB = float(RES.get("reserve_gib", 8))
 VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+HELPER_CFG: dict = CFG.get("helper") or {}
+CHAT_DIR = BASE / "chat"
+PROPOSALS: dict = {}
+PROPOSALS_LOCK = threading.Lock()
+_HELPER_PICK: dict = {}
+_HELPER_PICK_LOCK = threading.Lock()
+
+
+def reload_config() -> None:
+    """Hot-reload config.yaml after a confirmed proposal (helper/managed/resources)."""
+    global CFG, HELPER_CFG, RES, HEADROOM_FACTOR, RESERVE_GIB, VRAM_WARN_PCT
+    new = load_config()
+    CFG = new
+    HELPER_CFG = CFG.get("helper") or {}
+    RES = CFG.get("resources", {})
+    HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
+    RESERVE_GIB = float(RES.get("reserve_gib", 8))
+    VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
 
 
 def gufo_bin() -> str:
@@ -1953,6 +1990,398 @@ def build_status() -> dict:
 # HTTP
 # --------------------------------------------------------------------------- #
 
+
+# --------------------------------------------------------------------------- #
+# Chat helper — LLM assistant, read-only tools + confirmed config proposals
+# --------------------------------------------------------------------------- #
+
+
+def _helper_endpoints() -> list:
+    return [e for e in (HELPER_CFG.get("endpoints") or []) if e.get("base_url")]
+
+
+def helper_pick() -> dict | None:
+    """First reachable OpenAI-compatible endpoint (probe /v1/models, cached 30 s)."""
+    now = time.time()
+    with _HELPER_PICK_LOCK:
+        hit = _HELPER_PICK.get("v")
+        if hit and now - hit[0] < 30:
+            return hit[1]
+    for ep in _helper_endpoints():
+        base = str(ep["base_url"]).rstrip("/")
+        model = str(ep.get("model") or "")
+        try:
+            req = Request(base + "/v1/models", headers={"Accept": "application/json"})
+            with urlopen(req, timeout=4) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            ids = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+            chosen = model or (ids[0] if ids else "")
+            if chosen:
+                val = {"name": str(ep.get("name") or base), "base_url": base, "model": chosen}
+                with _HELPER_PICK_LOCK:
+                    _HELPER_PICK["v"] = (now, val)
+                return val
+        except (HTTPError, URLError, OSError, ValueError):
+            continue
+    with _HELPER_PICK_LOCK:
+        _HELPER_PICK["v"] = (now, None)
+    return None
+
+
+def _condensed_status() -> dict:
+    st = build_status()
+    return {
+        "app": st.get("app"),
+        "resources": st.get("resources"),
+        "gufo": st.get("gufo"),
+        "units": [{"unit": u["unit"], "id": u.get("id"), "active": u.get("active"),
+                   "port": u.get("port"), "resident_gib": u.get("resident_gib"),
+                   "resident_estimated": u.get("resident_estimated"),
+                   "auto": bool(u.get("auto_discovered"))}
+                  for u in st.get("units", [])],
+        "errors": (st.get("errors") or [])[-5:],
+    }
+
+
+def _script_path(name_or_path: str):
+    """Resolve a script path only if managed in config.yaml (no arbitrary reads)."""
+    cand = Path(str(name_or_path)).expanduser()
+    for e in all_managed():
+        sp = e.get("script")
+        if not sp:
+            continue
+        p = Path(sp).expanduser()
+        if (str(cand) == str(p) or cand.name == p.name
+                or str(e.get("id") or "") == str(name_or_path)):
+            return p
+    return None
+
+
+def _tool_gufo_status(_args) -> str:
+    return json.dumps(_condensed_status(), ensure_ascii=False)[:6000]
+
+
+def _tool_gufo_dryrun(args) -> str:
+    pre = preflight(str(args.get("action") or ""), str(args.get("target") or ""), lang="en")
+    keep = {k: pre.get(k) for k in ("ok", "label", "summary", "warnings", "blocking", "ack_required")}
+    return json.dumps(keep, ensure_ascii=False)[:6000]
+
+
+def _tool_gufo_config(_args) -> str:
+    try:
+        return CONFIG_PATH.read_text(encoding="utf-8", errors="replace")[:12000]
+    except OSError as exc:
+        return json.dumps({"error": str(exc)})
+
+
+def _tool_gufo_script(args) -> str:
+    p = _script_path(str(args.get("name") or args.get("path") or ""))
+    if p is None or not p.is_file():
+        return json.dumps({"error": "script not managed in config.yaml or missing"})
+    txt = p.read_text(encoding="utf-8", errors="replace")[:8000]
+    return f"# gufo-control managed script: {p} (use this path for gufo_propose)\n" + txt
+
+
+def _log_path_mod(src: str):
+    if src.startswith("control"):
+        return LOG_PATH
+    if src.startswith("job:"):
+        with JOBS_LOCK:
+            j = JOBS.get(src[4:])
+        return Path(j["log"]) if j and j.get("log") else None
+    stem = Path(src.removeprefix("unit:")).stem
+    for c in (Path.home() / f"gufo-{stem}.log", Path.home() / f"{stem}.log"):
+        if c.is_file():
+            return c
+    return None
+
+
+def _tool_gufo_log(args) -> str:
+    p = _log_path_mod(str(args.get("src") or "control"))
+    if not p or not p.is_file():
+        return "(no log file)"
+    n = max(5, min(int(args.get("n") or 80), 400))
+    return _tail(str(p), n)
+
+
+def _tool_gufo_models(_args) -> str:
+    rows = (cached("models", 300, collect_models_gufo)[0] or {}).get("rows", [])
+    return json.dumps(rows[:40], ensure_ascii=False)[:6000]
+
+
+def _tool_gufo_extensions(_args) -> str:
+    rows = (cached("extensions", 60, collect_extensions)[0] or {}).get("rows", [])
+    keep = [{"name": r["name"], "installed": r.get("installed"), "version": r.get("version"),
+             "incompatible": r.get("incompatible"), "note": (r.get("note") or "")[:80]}
+            for r in rows]
+    return json.dumps(keep, ensure_ascii=False)[:6000]
+
+
+def _tool_gufo_propose(args) -> str:
+    kind = str(args.get("kind") or "")
+    old = str(args.get("old") or "")
+    new = str(args.get("new") or "")
+    reason = str(args.get("reason") or "")
+    if kind == "config":
+        path = CONFIG_PATH
+    elif kind == "script":
+        path = _script_path(str(args.get("path") or args.get("name") or ""))
+        if path is None:
+            hits = []
+            for e in all_managed():
+                sp = e.get("script")
+                if not sp:
+                    continue
+                p = Path(sp).expanduser()
+                try:
+                    if p.is_file() and old and old in p.read_text(encoding="utf-8"):
+                        hits.append(p)
+                except OSError:
+                    continue
+            if len(hits) == 1:
+                path = hits[0]
+            else:
+                return json.dumps({"error": "script not resolved - pass name or path, or quote old "
+                                             f"verbatim from exactly one managed script ({len(hits)} hits)"})
+    else:
+        return json.dumps({"error": "kind must be 'config' or 'script'"})
+    try:
+        txt = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return json.dumps({"error": str(exc)})
+    if not old or old not in txt:
+        return json.dumps({"error": "old text not found verbatim - read the file first and quote exactly"})
+    pid = f"{int(time.time())}-{hashlib.sha1((str(path) + old + new).encode()).hexdigest()[:8]}"
+    now = time.time()
+    with PROPOSALS_LOCK:
+        for k in [k for k, v in PROPOSALS.items() if now - v["ts_epoch"] > 900]:
+            PROPOSALS.pop(k, None)
+        PROPOSALS[pid] = {"ts_epoch": now, "kind": kind, "path": str(path),
+                          "old": old, "new": new, "reason": reason, "used": False}
+    return json.dumps({"proposal_id": pid, "kind": kind, "path": str(path),
+                       "reason": reason, "old": old, "new": new}, ensure_ascii=False)
+
+
+CHAT_TOOLS = {
+    "gufo_status": ("Current live status: units, resources, gufo binary, recent errors.", {}),
+    "gufo_dryrun": ("Preview an action (load/unload/install_model/update_gufo/...) exactly as the UI would run it.",
+                     {"action": ("string", True), "target": ("string", True)}),
+    "gufo_config": ("Full current config.yaml text - use for verbatim change proposals.", {}),
+    "gufo_script": ("Serve script content of a managed model (context size, temperature are hardcoded there).",
+                     {"name": ("string", True)}),
+    "gufo_log": ("Tail of control.log, unit:<name>.log or job:<id> log.",
+                 {"src": ("string", True), "n": ("number", False)}),
+    "gufo_models": ("Installed gufo-store models.", {}),
+    "gufo_extensions": ("Installed/available extensions with install status.", {}),
+    "gufo_propose": ("Propose a verbatim old->new replacement in config.yaml or a managed serve script; "
+                     "the user confirms in the UI. Nothing is written yet. For kind=script pass name "
+                     "(model id) or path; if omitted, the single managed script containing old verbatim is used.",
+                     {"kind": ("string", True), "old": ("string", True),
+                      "new": ("string", True), "reason": ("string", False),
+                      "name": ("string", False), "path": ("string", False)}),
+}
+
+_CHAT_TOOL_FN = {
+    "gufo_status": _tool_gufo_status,
+    "gufo_dryrun": _tool_gufo_dryrun,
+    "gufo_config": _tool_gufo_config,
+    "gufo_script": _tool_gufo_script,
+    "gufo_log": _tool_gufo_log,
+    "gufo_models": _tool_gufo_models,
+    "gufo_extensions": _tool_gufo_extensions,
+    "gufo_propose": _tool_gufo_propose,
+}
+
+
+def _tool_schemas() -> list:
+    out = []
+    for name, (desc, params) in CHAT_TOOLS.items():
+        props = {k: {"type": t} for k, (t, _req) in params.items()}
+        req = [k for k, (_t, r) in params.items() if r]
+        out.append({"type": "function", "function": {
+            "name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": req}}})
+    return out
+
+
+def _helper_prompt(lang: str) -> str:
+    st = _condensed_status()
+    man = []
+    for e in all_managed():
+        man.append(f"- {e['id']}: unit {e['unit']}, port {e.get('port')}, "
+                   f"resident {e.get('resident_gib')} GiB"
+                   f"{' (estimated)' if e.get('resident_estimated') else ''}, "
+                   f"script {e.get('script') or '-'}")
+    eps = "; ".join(f"{e.get('name')}={e.get('base_url')}" for e in _helper_endpoints())
+    res = st.get("resources") or {}
+    return (f"You are the Gufo Control Helper: an assistant inside Gufo Control ({APP_VERSION}, "
+            f"loopback-only) for the gufo serve stack on this host. Reply in "
+            f"{'German' if lang == 'de' else 'English'}.\n"
+            f"Current facts: gufo binary {gufo_bin()}; headroom factor {HEADROOM_FACTOR}, "
+            f"reserve {RESERVE_GIB} GiB; RAM free {res.get('mem', {}).get('available_gib')} GiB; "
+            f"GPU {res.get('vram_pct')}%; helper endpoints: {eps}.\n"
+            f"Managed models:\n" + "\n".join(man) + "\n"
+            "RULES:\n"
+            "1. Answer ONLY from tool results (gufo_status, gufo_dryrun, gufo_config, gufo_script, "
+            "gufo_log, gufo_models, gufo_extensions). Never guess; call a tool or say unknown.\n"
+            "2. You cannot start/stop units or install anything yourself - those run through the "
+            "existing Dry-Run -> Confirm -> Acknowledge flow in the UI. Explain and point the user "
+            "to the card.\n"
+            "3. Config or serve-script changes: propose with gufo_propose (old/new verbatim from "
+            "gufo_config/gufo_script); the user confirms in the UI. Never claim something is applied.\n"
+            "4. Serve scripts are the source of truth for serve logic (context size, temperature "
+            "are hardcoded there).\n"
+            "5. Keep answers short; quote numbers exactly from the tools.\n"
+            "6. The conversation history may contain messages in other languages; always "
+            "reply in the requested language regardless of the history language.")
+
+
+def _chat_path(sid: str) -> Path:
+    return CHAT_DIR / f"{sid}.jsonl"
+
+
+def _chat_history(sid: str, limit: int = 40) -> list:
+    p = _chat_path(sid)
+    if not p.is_file():
+        return []
+    out = []
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+        try:
+            m = json.loads(ln)
+        except ValueError:
+            continue
+        if m.get("role") in ("user", "assistant"):
+            out.append({"role": m["role"], "content": m.get("content", "")})
+    return out
+
+
+def _chat_append(sid: str, role: str, content: str) -> None:
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(_chat_path(sid), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": now_ts(), "role": role, "content": content},
+                           ensure_ascii=False) + "\n")
+
+
+def _chat_sessions() -> list:
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for p in sorted(CHAT_DIR.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)[:10]:
+        last = ""
+        try:
+            for ln in reversed(p.read_text(encoding="utf-8", errors="replace").splitlines()):
+                m = json.loads(ln)
+                if m.get("role") == "user":
+                    last = m.get("content", "")[:80]
+                    break
+        except (OSError, ValueError):
+            pass
+        out.append({"id": p.stem, "last": last})
+    return out
+
+
+def _llm_call(ep: dict, msgs: list, tools: list, timeout: int) -> dict:
+    body = {"model": ep["model"], "messages": msgs}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    req = Request(ep["base_url"] + "/v1/chat/completions",
+                  data=json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json", "Accept": "application/json"},
+                  method="POST")
+    with urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def chat_turn(sid: str, text: str, lang: str, emit) -> None:
+    ep = helper_pick()
+    if ep is None:
+        emit({"ev": "error", "error": msg("helper-no-endpoint", lang)})
+        return
+    _chat_append(sid, "user", text)
+    msgs = [{"role": "system", "content": _helper_prompt(lang)}] + _chat_history(sid)
+    final = ""
+    timeout = int(HELPER_CFG.get("llm_timeout_s", 90))
+    for _ in range(int(HELPER_CFG.get("max_tool_rounds", 6))):
+        try:
+            resp = _llm_call(ep, msgs, _tool_schemas(), timeout)
+        except (HTTPError, URLError, OSError, ValueError) as exc:
+            emit({"ev": "error", "error": msg("chat-llm-fail", lang,
+                                               err=f"{type(exc).__name__}: {exc}")})
+            return
+        msgm = ((resp.get("choices") or [{}])[0]).get("message") or {}
+        txt = str(msgm.get("content") or "")
+        tcs = msgm.get("tool_calls") or []
+        if txt:
+            final = txt
+            emit({"ev": "delta", "text": txt})
+        msgs.append({"role": "assistant", "content": txt, "tool_calls": tcs} if tcs
+                    else {"role": "assistant", "content": txt})
+        if not tcs:
+            break
+        for tc in tcs:
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            emit({"ev": "tool", "name": name, "args": args})
+            if name not in _CHAT_TOOL_FN:
+                res = json.dumps({"error": f"unknown tool {name}"})
+            else:
+                try:
+                    res = _CHAT_TOOL_FN[name](args)
+                except Exception as exc:  # noqa: BLE001
+                    res = json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+                    note_error(f"chat tool {name}: {exc}")
+            emit({"ev": "toolres", "name": name,
+                  "ok": not res.startswith('{"error"'), "result": res[:1500]})
+            msgs.append({"role": "tool", "tool_call_id": tc.get("id"), "content": res})
+    if final:
+        _chat_append(sid, "assistant", final)
+    emit({"ev": "done", "session": sid})
+
+
+def _sse_begin(h) -> None:
+    h.send_response(200)
+    h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    h.send_header("Cache-Control", "no-store")
+    h.send_header("Connection", "close")
+    h.end_headers()
+
+
+def _sse_event(h, obj) -> None:
+    h.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8"))
+    h.wfile.flush()
+
+
+def apply_proposal(pid: str, lang: str) -> dict:
+    now = time.time()
+    with PROPOSALS_LOCK:
+        p = PROPOSALS.get(pid)
+        if not p or p.get("used") or now - p["ts_epoch"] > 900:
+            return {"ok": False, "error": msg("prop-gone", lang)}
+        path = Path(p["path"])
+        try:
+            txt = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if p["old"] not in txt:
+            return {"ok": False, "error": msg("prop-old-missing", lang)}
+        bak = path.with_name(path.name + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        bak.write_text(txt, encoding="utf-8")
+        path.write_text(txt.replace(p["old"], p["new"], 1), encoding="utf-8")
+        p["used"] = True
+        kind, ppath = p["kind"], str(path)
+    if kind == "config":
+        reload_config()
+        note = msg("prop-applied-config", lang, bak=str(bak))
+    else:
+        note = msg("prop-applied-script", lang, path=ppath, bak=str(bak))
+    log("ACTION", f"chat proposal {pid} applied ({kind} {ppath})")
+    return {"ok": True, "proposal_id": pid, "path": ppath, "backup": str(bak), "note": note}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"gufo-control/{APP_VERSION}"
@@ -2071,6 +2500,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send(200, {"ok": True, "src": src, "tail": _tail(path, 300)})
                 return
+            if u.path == "/api/chat/sessions":
+                self._send(200, {"ok": True, "sessions": _chat_sessions()})
+                return
+            if u.path == "/api/chat/history":
+                sid = (q.get("id") or [""])[0]
+                if not re.fullmatch(r"[a-z0-9-]{1,40}", sid):
+                    self._send(400, {"ok": False, "error": msg("http-chat-bad-sid", lang)})
+                    return
+                self._send(200, {"ok": True, "session": sid, "messages": _chat_history(sid)})
+                return
             self._send(404, {"ok": False, "error": msg("http-path", lang)})
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -2126,6 +2565,37 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, {"ok": True, **r})
             return
+        if u.path == "/api/chat":
+            if not HELPER_CFG.get("enabled", True):
+                self._send(400, {"ok": False, "error": msg("chat-disabled", lang)})
+                return
+            text = str(body.get("message") or "").strip()
+            if not text:
+                self._send(400, {"ok": False, "error": msg("http-chat-empty", lang)})
+                return
+            sid = str(body.get("session_id") or "")
+            if not re.fullmatch(r"[a-z0-9-]{1,40}", sid):
+                sid = f"c{int(time.time())}-{hashlib.sha1(text.encode()).hexdigest()[:6]}"
+            _sse_begin(self)
+            try:
+                chat_turn(sid, text, lang, lambda o: _sse_event(self, o))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:  # noqa: BLE001
+                note_error(f"/api/chat: {type(exc).__name__}: {exc}")
+                try:
+                    _sse_event(self, {"ev": "error",
+                                       "error": msg("chat-llm-fail", lang,
+                                                    err=f"{type(exc).__name__}: {exc}")})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+        if u.path == "/api/chat/apply":
+            if body.get("confirm") is not True:
+                self._send(400, {"ok": False, "error": msg("http-confirm-missing", lang)})
+                return
+            self._send(200, apply_proposal(str(body.get("proposal_id") or ""), lang))
+            return
         self._send(404, {"ok": False, "error": msg("http-path", lang)})
 
 
@@ -2135,6 +2605,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     pm, _ = port_map()
     if APP_PORT in pm:
