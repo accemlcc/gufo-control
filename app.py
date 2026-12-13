@@ -1653,6 +1653,55 @@ def _step(jid: str, name: str, cmd: list, timeout: int, cwd=None, env=None, logf
     return rc, out or ""
 
 
+def _dir_alloc_bytes(path: Path) -> int:
+    """Really allocated bytes (st_blocks) — gufo preallocates sparse .part files,
+    so apparent size would show 100 % immediately."""
+    total = 0
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                try:
+                    if e.is_file(follow_symlinks=False):
+                        total += e.stat(follow_symlinks=False).st_blocks * 512
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _size_text_to_bytes(txt: str) -> int:
+    m = re.match(r"\s*([0-9.]+)\s*([KMGT]?)i?B", txt or "", re.I)
+    if not m:
+        return 0
+    mult = {"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[m.group(2).upper()]
+    return int(float(m.group(1)) * mult)
+
+
+def _install_progress_watcher(jid: str, target: str, stop: threading.Event) -> None:
+    """Samples the gufo model store while 'gufo model install' runs and publishes
+    progress (bytes, percent, MB/s, ETA) into the job dict."""
+    models_dir = Path(CFG.get("gufo", {}).get("models_dir", "~/.local/share/gufo/models")).expanduser()
+    dl, blobs = models_dir / "downloads", models_dir / "blobs"
+    rows = (cached("models", 300, collect_models_gufo)[0] or {}).get("rows", [])
+    total = next((_size_text_to_bytes(r.get("size", "")) for r in rows if r.get("id") == target), 0)
+    base_blobs = _dir_alloc_bytes(blobs)
+    t0 = last_t = time.time()
+    last_b, rate = 0, 0.0
+    while not stop.wait(3):
+        done = max(0, _dir_alloc_bytes(dl) + _dir_alloc_bytes(blobs) - base_blobs)
+        now = time.time()
+        if now - last_t > 0:
+            inst = (done - last_b) / (now - last_t)
+            rate = inst if rate == 0 else 0.7 * rate + 0.3 * inst
+        last_b, last_t = done, now
+        pct = min(99.9, done * 100.0 / total) if total else None
+        eta = int((total - done) / rate) if total and rate > 1e5 and done < total else None
+        _job_set(jid, progress={"done": done, "total": total, "pct": pct,
+                                "mb_s": round(rate / 1e6, 1), "eta_s": eta,
+                                "elapsed_s": int(now - t0)})
+
+
 def _monitor_load(entry: dict, lang: str = "en") -> str:
     """Waits until unit active + port listening + /health. Returns end-state string."""
     unit = entry["unit"]
@@ -1760,8 +1809,16 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
 
             if action == "install_model":
                 binp = gufo_bin()
-                rc, out = _step(jid, "gufo-model-install",
-                                [binp, "model", "install", target], 3600, logfh=logfh, lang=lang)
+                stop_ev = threading.Event()
+                threading.Thread(target=_install_progress_watcher, args=(jid, target, stop_ev),
+                                 daemon=True, name=f"progress-{jid}").start()
+                try:
+                    rc, out = _step(jid, "gufo-model-install",
+                                    [binp, "model", "install", target], 4 * 3600,
+                                    logfh=logfh, lang=lang)
+                finally:
+                    stop_ev.set()
+                    _job_set(jid, progress=None)
                 refresh_cache_sync("models", collect_models_gufo)
                 if rc == 0:
                     _job_set(jid, state="done", rc=0, ended=now_ts())

@@ -59,6 +59,8 @@ select{background:var(--chip);color:var(--fg);border:1px solid var(--border);bor
 .blockbox ul{margin:4px 0 0 16px;padding:0}
 label.ack{display:block;margin:5px 0;font-size:13px}
 .jobs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.pbar{display:inline-block;width:140px;height:8px;background:#2a3140;border-radius:4px;vertical-align:middle;overflow:hidden}
+.pfill{display:block;height:100%;background:var(--accent,#4da3ff);transition:width .5s}
 .job{background:var(--chip);border:1px solid var(--border);border-radius:6px;padding:4px 10px;font-size:12.5px}
 .spin{color:var(--muted);font-size:12.5px;font-style:italic}
 a{color:var(--accent)}
@@ -409,10 +411,20 @@ function renderUpd(){
   $("upd").innerHTML=h;
 }
 
+function fmtGB(b){return (b/1e9).toFixed(b>=1e11?0:1)}
+function fmtEta(s){if(s==null)return "";const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+"h "+m+"min":(m?m+" min":s+" s")}
+function progressHtml(p){
+  const pct=p.pct!=null?p.pct:0;
+  const txt=fmtGB(p.done)+(p.total?" / "+fmtGB(p.total):"")+" GB"+(p.pct!=null?" ("+pct.toFixed(1)+" %)":"")
+    +(p.mb_s?" · "+p.mb_s+" MB/s":"")+(p.eta_s!=null?" · ETA "+fmtEta(p.eta_s):"");
+  return '<span class="pbar" title="'+esc(txt)+'"><span class="pfill" style="width:'+pct.toFixed(1)+'%"></span></span> <span class="muted">'+esc(txt)+'</span>';
+}
+
 function renderJobs(){
   const js=(S.jobs||[]);
   $("jobs").innerHTML = js.length ? '<div class="jobs">'+js.map(j=>
     '<span class="job"><b>'+esc(j.action)+'</b> '+esc(j.target)+' — '+esc(j.state)
+    +(j.progress?progressHtml(j.progress):"")
     +(j.error?' <span style="color:var(--err)">'+esc(j.error.slice(0,80))+'</span>':"")
     +' <button data-act="logjob" data-target="'+esc(j.id)+'">'+t("log_btn")+'</button></span>').join("")+'</div>'
     : '<span class="muted">'+t("jobs_none")+'</span>';
