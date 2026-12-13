@@ -9,8 +9,8 @@ Schlanke lokale Web-Oberfläche (`http://127.0.0.1:8788`) zur Steuerung eines [G
 ## Funktionen
 
 - **Service-Dashboard (`systemd --user`):** Live-Status, Port, PID, RSS-Speicher, `/health`-Probe sowie Load-/Unload-Buttons für konfigurierte Dienste und **automatisch erkannte Gufo-Store-Modelle** (LLM, Bild, Embeddings, TTS, ASR, Rerank, Video, Decision) plus Read-Only-Überwachung für Begleit-Services.
-- **Parallele Modality-Slots + OOM-Schutz:** Per `gufo model install` installierte Modelle erscheinen automatisch mit eigenen Modality-Ports (`:8101` LLM, `:8094` Bild, `:8095` Embedding, `:8096` TTS, `:8097` ASR, `:8098` Rerank, `:8099` Video, `:8100` Decision), sodass z. B. TTS, ASR und Embeddings **parallel** zu LLM oder Bildserver laufen können — jeder Start bleibt durch den Live-`MemAvailable`-OOM-Check (`Resident × 1.2 + Reserve`) und Port-Prüfung abgesichert.
-- **Dry-Run → Bestätigen → Verifizieren:** Vor jeder Aktion zeigt ein Preflight-Dialog exakte Kommandos, freien RAM-Headroom (`MemAvailable` + Reserve + Sicherheitsfaktor), aktive Units, die ein Skript stoppen würde (mit expliziten Checkboxen), sowie Hinweise.
+- **Parallele Modality-Slots + OOM-Schutz:** Per `gufo model install` installierte Modelle erscheinen automatisch mit eigenen Modality-Ports (`:8101` LLM, `:8094` Bild, `:8095` Embedding, `:8096` TTS, `:8097` ASR, `:8098` Rerank, `:8099` Video, `:8100` Decision), sodass z. B. TTS, ASR und Embeddings **parallel** zu LLM oder Bildserver laufen können — jeder Start bleibt durch den swap-bewussten RAM-Headroom-Check (`verfügbarer RAM + SSD-Swap − Reserve − Sicherheitsfaktor`; harte Blocks nur bei `resources.strict: true`) und Port-Prüfung abgesichert.
+- **Dry-Run → Bestätigen → Verifizieren:** Vor jeder Aktion zeigt ein Preflight-Dialog exakte Kommandos, freien RAM-Headroom (verfügbarer RAM + Swap − Reserve − Sicherheitsfaktor), aktive Units, die ein Skript stoppen würde (mit expliziten Checkboxen), sowie Hinweise.
 - **Modelle & Plattenübersicht:** Zeigt `gufo model list` (mit Ein-Klick-Installation) und scannt lokale Modellordner inkl. Größenangabe.
 - **Extensions-Manager:** Listet eingebaute, installierte und Registry-Extensions (`gufo extension list`) mit Ein-Klick-Install und Update gegen das Gufo-SDK.
 - **Gufo-Update-Prüfung:** Prüft neue Releases von `gufo-org/gufo` auf GitHub, zeigt lokale `gufo`-Binaries und führt auf Wunsch ein sauberes `git` + `nix build`-Update nach expliziter Bestätigung aus.
@@ -106,7 +106,7 @@ Explizite Einträge unter `managed:` haben immer Vorrang (eigene Skripte, Flags 
      log: ~/gufo-flux-klein.log
    ```
    - `script_stops`: Units, die dein Skript beim Start beendet. Ist eine davon aktiv, verlangt Gufo Control vorab eine explizite Checkbox-Bestätigung.
-   - `resident_gib` + `resident_estimated`: Basis für den RAM-Headroom-Guard (`gemessen`: `resident + reserve_gib`; `geschätzt`: `resident * headroom_factor + reserve_gib`, gedeckelt auf `MemTotal - reserve_gib`).
+   - `resident_gib` + `resident_estimated`: Basis für den RAM-Headroom-Guard (`gemessen`: `resident + reserve_gib`; `geschätzt`: `resident * headroom_factor + reserve_gib`, gegen verfügbaren RAM + SSD-Swap geprüft — `resources.swap_headroom: true` per Default; hart blockiert nur bei `resources.strict: true`).
 
 ### Abschnitt `readonly:`
 

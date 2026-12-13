@@ -112,23 +112,37 @@ MSG = {
         "de": ("RAM-Messung fehlgeschlagen (/proc/meminfo) — Headroom-Check übersprungen; "
                "der Ladeversuch könnte trotzdem fehlschlagen.")},
     "headroom-phys": {
-        "en": ("Model resident estimate {res} GiB exceeds the physically usable RAM limit "
-               "{ceiling} GiB (MemTotal {total} GiB − reserve {reserve} GiB) — a load would be pointless"),
-        "de": ("Modell-Resident-Schätzung {res} GiB übersteigt die physikalisch nutzbare "
-               "RAM-Grenze {ceiling} GiB (MemTotal {total} GiB − Reserve {reserve} GiB) — "
-               "ein Load wäre sinnlos")},
-    "headroom-note": {
-        "en": ("Note: {res} GiB × {factor} + {reserve} GiB exceeds what is physically possible; "
-               "checked against the limit {ceiling} GiB (gufo spreads weights over GTT; "
-               "MemAvailable at start is decisive)."),
-        "de": ("Hinweis: {res} GiB × {factor} + {reserve} GiB übersteigt das physikalisch "
-               "Mögliche; geprüft wird der Grenzwert {ceiling} GiB (gufo verteilt Gewichte über GTT; "
-               "maßgebend ist MemAvailable beim Start).")},
+        "en": ("Model resident estimate {res} GiB exceeds the usable limit {ceiling} GiB "
+               "(MemTotal {total} GiB + swap {swap} GiB) — strict mode (resources.strict: true) "
+               "blocks the load"),
+        "de": ("Modell-Resident-Schätzung {res} GiB überschreitet die nutzbare Grenze "
+               "{ceiling} GiB (MemTotal {total} GiB + Swap {swap} GiB) — der Strict-Modus "
+               "(resources.strict: true) blockiert den Load")},
     "headroom-line": {
-        "en": ("RAM available {avail} GiB | model resident estimate {res} GiB ({meas}) | "
+        "en": ("Available RAM{swapnote}: {avail} GiB | model resident estimate {res} GiB ({meas}) | "
                "required ~{req} GiB"),
-        "de": ("RAM verfügbar {avail} GiB | Modell-Resident-Schätzung {res} GiB "
+        "de": ("Verfügbar RAM{swapnote}: {avail} GiB | Modell-Resident-Schätzung {res} GiB "
                "({meas}) | erforderlich ~{req} GiB")},
+    "headroom-swap": {
+        "en": ("Model resident estimate {res} GiB exceeds currently available RAM ({avail} GiB) "
+               "by ~{over} GiB — gufo pages weights out to SSD swap (~{swap_free} GiB free). "
+               "Designed for tight loads; the system may feel sluggish while swapping."),
+        "de": ("Modell-Resident-Schätzung {res} GiB überschreibt den aktuell verfügbaren RAM "
+               "({avail} GiB) um ~{over} GiB — gufo lagert Gewichte auf SSD-Swap aus "
+               "(~{swap_free} GiB frei). Für knappe Ladevorgänge ausgelegt; das System kann "
+               "beim Swappen träge wirken.")},
+    "headroom-over-ceiling": {
+        "en": ("Resident estimate {res} GiB exceeds RAM+swap ({ceiling} GiB) — the load may end "
+               "in the OOM killer. Allowed because resources.strict is off; watch RAM closely "
+               "after the load."),
+        "de": ("Resident-Schätzung {res} GiB überschreibt RAM+Swap ({ceiling} GiB) — der "
+               "Ladeversuch kann im OOM-Killer enden. Erlaubt, weil resources.strict aus ist; "
+               "RAM nach dem Load genau beobachten.")},
+    "headroom-peak": {
+        "en": ("Peak requirement exceeds available RAM+swap ({limit} GiB) — allowed because "
+               "resources.strict is off; expect swap thrashing during the load. {line}"),
+        "de": ("Spitzenbedarf überschreibt verfügbar RAM+Swap ({limit} GiB) — erlaubt, weil "
+               "resources.strict aus ist; mit Swap-Thrashing während des Loads rechnen. {line}")},
     "meas-measured": {"en": "measured", "de": "gemessen"},
     "meas-estimated": {"en": "estimated", "de": "geschätzt"},
     "hint-unload": {
@@ -152,10 +166,10 @@ MSG = {
                "(bis 256K KV-Cache) könnten das überschießen — RAM nach dem "
                "Load im Auge behalten.")},
     "headroom-unclear": {
-        "en": ("RAM headroom unclear, conservatively rejected: model on disk {disk} GiB > "
-               "available {avail} GiB; no resident estimate in config.yaml"),
-        "de": ("RAM-Headroom unklar, konservativ abgelehnt: Modell auf Platte {disk} GiB > "
-               "verfügbar {avail} GiB; keine Resident-Schätzung in config.yaml")},
+        "en": ("RAM headroom unclear, conservatively rejected: model on disk {disk} GiB exceeds "
+               "the RAM+swap limit ({avail} GiB); no resident estimate in config.yaml"),
+        "de": ("RAM-Headroom unklar, konservativ abgelehnt: Modell auf Platte {disk} GiB überschreibt "
+               "das RAM+Swap-Limit ({avail} GiB); keine Resident-Schätzung in config.yaml")},
     "resident-missing-warn": {
         "en": ("No resident value in config.yaml — conservative check only "
                "(disk {disk} GiB vs available {avail} GiB)."),
@@ -426,6 +440,8 @@ RES = CFG.get("resources", {})
 HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
 RESERVE_GIB = float(RES.get("reserve_gib", 8))
 VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+SWAP_HEADROOM = bool(RES.get("swap_headroom", True))
+STRICT_HEADROOM = bool(RES.get("strict", False))
 HELPER_CFG: dict = CFG.get("helper") or {}
 CHAT_DIR = BASE / "chat"
 PROPOSALS: dict = {}
@@ -437,6 +453,7 @@ _HELPER_PICK_LOCK = threading.Lock()
 def reload_config() -> None:
     """Hot-reload config.yaml after a confirmed proposal (helper/managed/resources)."""
     global CFG, HELPER_CFG, RES, HEADROOM_FACTOR, RESERVE_GIB, VRAM_WARN_PCT
+    global SWAP_HEADROOM, STRICT_HEADROOM
     new = load_config()
     CFG = new
     HELPER_CFG = CFG.get("helper") or {}
@@ -444,6 +461,8 @@ def reload_config() -> None:
     HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
     RESERVE_GIB = float(RES.get("reserve_gib", 8))
     VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+    SWAP_HEADROOM = bool(RES.get("swap_headroom", True))
+    STRICT_HEADROOM = bool(RES.get("strict", False))
     with _HELPER_PICK_LOCK:
         _HELPER_PICK.clear()
 
@@ -1250,41 +1269,56 @@ def collect_versions_cached() -> dict:
 
 
 def _headroom_check(entry: dict, mem, active_other: list | None = None, lang: str = "en") -> tuple:
+    """RAM headroom guard — warning-first by default (resources.strict: false).
+    gufo models are designed to use ~full RAM even when tight, and SSD swap
+    (resources.swap_headroom: true) absorbs overflow. Hard blocks remain only
+    in strict mode, or when the estimate exceeds RAM+swap entirely."""
     blocking, warnings = [], []
     if mem is None:
         warnings.append(msg("mem-fail", lang))
         return blocking, warnings
     avail = mem["mem_available_gib"]
+    total = mem["mem_total_gib"]
+    swap_free = round(max(0.0, mem.get("swap_total_gib", 0.0) - mem.get("swap_used_gib", 0.0)), 1)
+    swap_room = swap_free if SWAP_HEADROOM else 0.0
+    limit = round(avail + swap_room, 1)    # allocatable right now (RAM + swap)
+    ceiling = round(total + swap_room, 1)  # physically possible maximum (RAM + swap)
     resident = entry.get("resident_gib")
     est = entry.get("resident_estimated", True)
+    swapnote = "+swap" if swap_room > 0 else ""
     if resident:
-        ceiling = round(mem["mem_total_gib"] - RESERVE_GIB, 1)
-        if resident > ceiling:
-            blocking.append({"code": "headroom",
-                             "message": msg("headroom-phys", lang, res=resident, ceiling=ceiling,
-                                            total=mem["mem_total_gib"], reserve=RESERVE_GIB)})
-            return blocking, warnings
         factor = HEADROOM_FACTOR if est else 1.0
         required = round(resident * factor + RESERVE_GIB, 1)
-        if required > ceiling:
-            required = ceiling
-            warnings.append(msg("headroom-note", lang, res=resident, factor=HEADROOM_FACTOR,
-                                reserve=RESERVE_GIB, ceiling=ceiling))
-        line = msg("headroom-line", lang, avail=avail, res=resident,
+        if resident > ceiling and STRICT_HEADROOM:
+            blocking.append({"code": "headroom",
+                             "message": msg("headroom-phys", lang, res=resident, ceiling=ceiling,
+                                            total=total, swap=swap_room)})
+            return blocking, warnings
+        if resident > ceiling:
+            warnings.append(msg("headroom-over-ceiling", lang, res=resident, ceiling=ceiling))
+        if resident > avail:
+            warnings.append(msg("headroom-swap", lang, res=resident, avail=avail,
+                                over=round(resident - avail, 1), swap_free=swap_free))
+        line = msg("headroom-line", lang, avail=limit, res=resident, swapnote=swapnote,
                    meas=msg("meas-measured" if not est else "meas-estimated", lang), req=required)
-        if avail < required:
-            hint = msg("hint-unload", lang) if active_other else msg("hint-empty", lang, req=required, avail=avail)
-            blocking.append({"code": "headroom", "message": msg("headroom", lang, line=line, hint=hint)})
+        if required > limit:
+            if STRICT_HEADROOM:
+                hint = msg("hint-unload", lang) if active_other else msg("hint-empty", lang,
+                                                                         req=required, avail=limit)
+                blocking.append({"code": "headroom",
+                                 "message": msg("headroom", lang, line=line, hint=hint)})
+            else:
+                warnings.append(msg("headroom-peak", lang, line=line, limit=limit))
         else:
             warnings.append(msg("headroom-ok", lang, line=line))
-            margin = round(avail - required, 1)
+            margin = round(limit - required, 1)
             if margin < 12:
                 warnings.append(msg("tight-margin", lang, margin=margin))
     else:
         disk = entry.get("disk_gib")
-        if disk and disk > avail:
+        if disk and disk > ceiling:
             blocking.append({"code": "headroom",
-                             "message": msg("headroom-unclear", lang, disk=disk, avail=avail)})
+                             "message": msg("headroom-unclear", lang, disk=disk, avail=ceiling)})
         else:
             warnings.append(msg("resident-missing-warn", lang,
                                 disk=disk if disk is not None else "?", avail=avail))
@@ -2468,7 +2502,8 @@ def _helper_prompt(lang: str) -> str:
             f"loopback-only) for the gufo serve stack on this host. Reply in "
             f"{'German' if lang == 'de' else 'English'}.\n"
             f"Current facts: gufo binary {gufo_bin()}; headroom factor {HEADROOM_FACTOR}, "
-            f"reserve {RESERVE_GIB} GiB; RAM free {res.get('mem', {}).get('mem_available_gib')} GiB; "
+            f"reserve {RESERVE_GIB} GiB; swap-as-headroom {SWAP_HEADROOM}; "
+            f"strict mode {STRICT_HEADROOM}; RAM free {res.get('mem', {}).get('mem_available_gib')} GiB; "
             f"GPU {res.get('vram_pct')}%; helper endpoints: {eps}.\n"
             f"Managed models:\n" + "\n".join(man) + "\n"
             "STRIX HALO RAM/VRAM & BIOS REFERENCE (verified facts):\n"

@@ -32,6 +32,10 @@ resources:
   reserve_gib: 8           # minimum free RAM kept in reserve before loading
   headroom_factor: 1.2     # safety multiplier for estimated resident sizes
   vram_warn_pct: 90        # warning threshold for rocm-smi VRAM %
+  swap_headroom: true      # count free SSD swap as headroom — gufo models are designed
+                           # to use ~full RAM even when tight; swap absorbs overflow
+  strict: false            # true = hard-block loads with insufficient headroom (old
+                           # behaviour); false = warn but allow (default)
 
 update:
   nix_package: release     # flake output: release | default | sdk | release-sdk
@@ -39,7 +43,8 @@ update:
 # Auto-discover models installed in gufo's store (~/.local/share/gufo/models/installed.json)
 # that are not already configured under `managed:` below. Each modality gets its own
 # parallel port slot (e.g., TTS + ASR + Embedding can run alongside LLM + Image),
-# while every load remains guarded by the live MemAvailable OOM headroom check.
+# while every load remains guarded by the swap-aware RAM headroom check (see
+# resources: above — available RAM + SSD swap; hard blocks only with strict: true).
 auto_managed:
   enabled: true
   host: 127.0.0.1

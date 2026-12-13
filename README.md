@@ -9,8 +9,8 @@ Lightweight local web UI (`http://127.0.0.1:8788`) for managing a [Gufo](https:/
 ## Features
 
 - **Service Dashboard (`systemd --user`):** Live status, port, PID, RSS memory, `/health` probe, and Load / Unload controls for configured services and **auto-discovered Gufo store models** (LLM, image, embedding, TTS, ASR, rerank, video, decision), plus read-only monitoring for companion services.
-- **Parallel Modality Slots + OOM Guard:** Models installed via `gufo model install` automatically appear with dedicated per-modality ports (`:8101` LLM, `:8094` image, `:8095` embedding, `:8096` TTS, `:8097` ASR, `:8098` rerank, `:8099` video, `:8100` decision) so TTS/ASR/embeddings can run **in parallel** alongside your LLM or image server — while every load is gated by live `MemAvailable` RAM headroom (`resident × 1.2 + reserve`) and port-occupancy checks.
-- **Dry-Run → Confirm → Verify Workflow:** Every action opens a preflight dialog showing exact commands, RAM headroom (`MemAvailable` + reserve + safety factor), active units that a script would stop (with explicit checkboxes), and warnings before anything runs.
+- **Parallel Modality Slots + OOM Guard:** Models installed via `gufo model install` automatically appear with dedicated per-modality ports (`:8101` LLM, `:8094` image, `:8095` embedding, `:8096` TTS, `:8097` ASR, `:8098` rerank, `:8099` video, `:8100` decision) so TTS/ASR/embeddings can run **in parallel** alongside your LLM or image server — while every load is gated by a swap-aware RAM headroom guard (`resident × 1.2 + reserve` vs available RAM + SSD swap; hard blocks only with `resources.strict: true`) and port-occupancy checks.
+- **Dry-Run → Confirm → Verify Workflow:** Every action opens a preflight dialog showing exact commands, RAM headroom (available RAM + swap − reserve − safety factor), active units that a script would stop (with explicit checkboxes), and warnings before anything runs.
 - **Models & Disk Overview:** Lists `gufo model list` (with one-click install) and scans your local model directories with sizes.
 - **Extensions Manager:** Displays built-in, installed, and registry extensions (`gufo extension list`) with one-click install and update against your Gufo SDK.
 - **Gufo Release Checker & Updater:** Checks `gufo-org/gufo` releases on GitHub, lists local `gufo` binaries, and optionally runs a clean `git` + `nix build` update after explicit confirmation.
@@ -106,7 +106,7 @@ Explicit entries under `managed:` take full precedence (custom scripts, flags, o
      log: ~/gufo-flux-klein.log
    ```
    - `script_stops`: list of units that your script stops on launch. If any of them is currently active, Gufo Control requires an explicit checkbox confirmation before running.
-   - `resident_gib` + `resident_estimated`: used by the RAM headroom guard (`measured` checks `resident + reserve_gib`; `estimated` checks `resident * headroom_factor + reserve_gib`, clamped to `MemTotal - reserve_gib`).
+   - `resident_gib` + `resident_estimated`: used by the RAM headroom guard (`measured` checks `resident + reserve_gib`; `estimated` checks `resident * headroom_factor + reserve_gib`, compared against available RAM + SSD swap — `resources.swap_headroom: true` by default; hard blocks only with `resources.strict: true`).
 
 ### `readonly:` services
 
