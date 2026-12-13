@@ -13,6 +13,11 @@ UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_FILE="$UNIT_DIR/$UNIT_NAME"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_FILE="$DESKTOP_DIR/gufo-control.desktop"
+USER_DESKTOP_DIR="$(command -v xdg-user-dir >/dev/null 2>&1 && xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+USER_DESKTOP_FILE=""
+if [ -n "$USER_DESKTOP_DIR" ] && [ "$USER_DESKTOP_DIR" != "$HOME" ] && [ -d "$USER_DESKTOP_DIR" ]; then
+  USER_DESKTOP_FILE="$USER_DESKTOP_DIR/gufo-control.desktop"
+fi
 
 MODE="auto"
 for arg in "$@"; do
@@ -33,7 +38,7 @@ done
 
 if [ "$MODE" = "uninstall" ]; then
   systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
-  rm -f "$UNIT_FILE" "$DESKTOP_FILE"
+  rm -f "$UNIT_FILE" "$DESKTOP_FILE" ${USER_DESKTOP_FILE:+"$USER_DESKTOP_FILE"}
   systemctl --user daemon-reload 2>/dev/null || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
   echo "OK: removed ${UNIT_NAME} and desktop shortcut (config.yaml and logs in ${SRC} were kept)."
@@ -269,13 +274,17 @@ else:
     fi
   fi
 
-  # Optional XDG desktop application shortcut (works on KDE, GNOME, XFCE, Cinnamon, MATE)
+  # Optional XDG desktop & app-menu shortcut (works on KDE, GNOME, XFCE, Cinnamon, MATE)
   if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d "$DESKTOP_DIR" ]; then
     echo ""
-    echo "--- Desktop Menu Shortcut ---"
-    echo "  Creates a standard XDG app-menu entry (${DESKTOP_FILE})"
-    echo "  supported by KDE, GNOME, XFCE, Cinnamon, and MATE (skipped on headless systems)."
-    if ask_yn "  Create a 'Gufo Control' application shortcut?" "N"; then
+    echo "--- Desktop & Menu Shortcut ---"
+    echo "  Creates an app-menu entry (${DESKTOP_FILE})"
+    if [ -n "$USER_DESKTOP_FILE" ]; then
+      echo "  and a clickable desktop icon (${USER_DESKTOP_FILE})."
+    else
+      echo "  supported by KDE, GNOME, XFCE, Cinnamon, and MATE (skipped on headless systems)."
+    fi
+    if ask_yn "  Create a 'Gufo Control' desktop/menu shortcut?" "Y"; then
       CREATE_DESKTOP=1
     else
       CREATE_DESKTOP=0
@@ -355,7 +364,13 @@ Terminal=false
 Categories=Development;System;Utility;
 EOF
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-  echo "Created desktop launcher: ${DESKTOP_FILE}"
+  echo "Created app-menu launcher: ${DESKTOP_FILE}"
+  if [ -n "$USER_DESKTOP_FILE" ]; then
+    cp "$DESKTOP_FILE" "$USER_DESKTOP_FILE"
+    chmod +x "$USER_DESKTOP_FILE"
+    command -v gio >/dev/null 2>&1 && gio set "$USER_DESKTOP_FILE" metadata::trusted true 2>/dev/null || true
+    echo "Created desktop icon: ${USER_DESKTOP_FILE}"
+  fi
 fi
 
 # 4. Install + start/restart systemd user service
