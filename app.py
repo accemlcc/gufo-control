@@ -250,6 +250,13 @@ MSG = {
     "upd-warn-4": {
         "en": "No automatic rollback — the old state path stays under ~/.local/state/gufo-<old>.",
         "de": "Kein automatischer Rollback — alter State-Pfad bleibt unter ~/.local/state/gufo-<alt>."},
+    "upd-warn-nix-untrusted": {
+        "en": ("Multi-user nix-daemon does not trust user '{user}' for gufo.cachix.org — "
+               "nix build may compile ROCm/Gufo from source (hours)! Fix: add "
+               "'trusted-users = root {user}' to /etc/nix/nix.conf and restart nix-daemon."),
+        "de": ("Multi-User nix-daemon vertraut Benutzer '{user}' nicht fuer gufo.cachix.org — "
+               "nix build koennte ROCm/Gufo komplett aus dem Source bauen (Stunden)! Fix: "
+               "'trusted-users = root {user}' in /etc/nix/nix.conf eintragen und nix-daemon neu starten.")},
     "label-ext": {"en": "Extension {target}", "de": "Extension {target}"},
     "ext-list-fail": {"en": "gufo extension list failed: {err}",
                        "de": "gufo extension list fehlgeschlagen: {err}"},
@@ -325,10 +332,10 @@ MSG = {
         "de": "gufo model install fehlgeschlagen (rc={rc}) — Job-Log"},
     "job-upd-step-fail": {
         "en": ("Update step failed — job log shows the failing step. Checkout may sit on the "
-               "new tag; revert with 'git -C ~/work/gufo checkout main'."),
+               "new tag; revert with 'git -C {checkout} checkout main'."),
         "de": ("Update-Schritt fehlgeschlagen — Job-Log zeigt den fehlerhaften Schritt. "
                "Checkout steht ggf. auf dem neuen Tag; zurueck mit "
-               "'git -C ~/work/gufo checkout main'.")},
+               "'git -C {checkout} checkout main'.")},
     "job-upd-warn": {
         "en": ("Units keep running with the old binary — restart affected units. "
                "Extensions maybe 'gufo extension update'."),
@@ -856,6 +863,55 @@ def nix_path() -> str | None:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return None
+
+
+def nix_build_cmd(nixp: str | None, pkg: str) -> list[str]:
+    """Always enable nix-command + flakes and accept flake nixConfig (gufo.cachix.org)
+    so updates work out of the box even on stock Nix installs without nix.conf tweaks."""
+    return [
+        nixp or "nix",
+        "--extra-experimental-features", "nix-command flakes",
+        "build",
+        "--accept-flake-config",
+        "--print-out-paths",
+        f".#{pkg}",
+    ]
+
+
+def check_nix_cachix_warning(nixp: str | None, lang: str = "en") -> str | None:
+    """Warn if a multi-user nix-daemon would ignore gufo.cachix.org (untrusted user)."""
+    if not nixp or not Path("/nix/var/nix/daemon-socket/socket").exists():
+        return None
+    rc, out, _ = run([nixp, "--extra-experimental-features", "nix-command flakes",
+                      "config", "show"], timeout=8)
+    if rc != 0:
+        return None
+    cfg: dict[str, str] = {}
+    for line in out.splitlines():
+        if " = " in line:
+            k, v = line.split(" = ", 1)
+            cfg[k.strip()] = v.strip()
+    subs = f"{cfg.get('substituters', '')} {cfg.get('extra-substituters', '')}"
+    if "gufo.cachix.org" in subs:
+        return None
+    trusted = cfg.get("trusted-users", "").split()
+    import getpass
+    user = getpass.getuser()
+    if "*" in trusted or user in trusted:
+        return None
+    try:
+        import grp
+        user_groups = {g.gr_name for g in grp.getgrall() if user in g.gr_mem}
+        try:
+            import pwd
+            user_groups.add(grp.getgrgid(pwd.getpwnam(user).pw_gid).gr_name)
+        except KeyError:
+            pass
+        if any(tok.startswith("@") and tok[1:] in user_groups for tok in trusted):
+            return None
+    except Exception:
+        pass
+    return msg("upd-warn-nix-untrusted", lang, user=user)
 
 
 def gufo_sdk_dir() -> str | None:
@@ -1416,7 +1472,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             msg("steps-header", lang),
             f"  1. git -C {chk.get('path')} fetch --tags origin",
             f"  2. git -C {chk.get('path')} checkout {tag}",
-            f"  3. {(nixp or 'nix')} build --print-out-paths .#{up.get('nix_package', 'release')}  (Cachix: gufo.cachix.org)",
+            f"  3. {' '.join(nix_build_cmd(nixp, up.get('nix_package', 'release')))}  (Cachix: gufo.cachix.org)",
             f"  4. ln -sfn <nix-store-path> {tagdir}",
             msg("step-verify", lang, path=tagdir),
         ]
@@ -1428,6 +1484,10 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
                                     "message": msg("dirty", lang, path=chk.get("path"))})
         if not nixp:
             res["blocking"].append({"code": "nix", "message": msg("nix-missing", lang)})
+        else:
+            nix_warn = check_nix_cachix_warning(nixp, lang)
+            if nix_warn:
+                res["warnings"].append(nix_warn)
         res["warnings"] += [msg("upd-warn-1", lang), msg("upd-warn-2", lang),
                             msg("upd-warn-3", lang), msg("upd-warn-4", lang)]
         res["ok"] = not res["blocking"]
@@ -1733,16 +1793,16 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                     ok &= rc == 0
                 if ok:
                     rc, out = _step(jid, "nix-build",
-                                    [nix_path() or "nix", "build", "--print-out-paths",
-                                     f".#{up.get('nix_package', 'release')}"],
+                                    nix_build_cmd(nix_path(), up.get("nix_package", "release")),
                                     7200, cwd=str(chk), logfh=logfh, lang=lang)
                     ok &= rc == 0
                     if ok:
-                        lines = [l for l in out.strip().splitlines() if l.strip()]
-                        store = lines[-1].strip() if lines else ""
-                        if not store.startswith("/nix/store/"):
+                        store_lines = [l.strip() for l in out.splitlines()
+                                       if l.strip().startswith("/nix/store/")]
+                        store = store_lines[-1] if store_lines else ""
+                        if not store:
                             ok = False
-                            log("FAIL", f"update_gufo {tag}: nix-build output unexpected: {store[:120]}")
+                            log("FAIL", f"update_gufo {tag}: nix-build output unexpected: {out[-160:]}")
                         else:
                             link = Path(CFG["gufo"]["state_dir"]) / f"gufo-{ver}"
                             rc2, _ = _step(jid, "symlink", ["ln", "-sfn", store, str(link)], 30,
@@ -1760,7 +1820,7 @@ def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
                     log("OK", f"update_gufo {tag}: installed + verified")
                 else:
                     _job_set(jid, state="failed", rc=1, ended=now_ts(),
-                             error=msg("job-upd-step-fail", lang))
+                             error=msg("job-upd-step-fail", lang, checkout=str(chk)))
                     log("FAIL", f"update_gufo {tag}: step failed")
                 return
 

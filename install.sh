@@ -66,6 +66,20 @@ detect_gufo_bin() {
   printf '%s' "$b"
 }
 
+detect_nix_bin() {
+  local b
+  b="$(command -v nix || true)"
+  if [ -z "$b" ]; then
+    for cand in /nix/var/nix/profiles/default/bin/nix "$HOME/.nix-profile/bin/nix"; do
+      if [ -x "$cand" ]; then
+        b="$cand"
+        break
+      fi
+    done
+  fi
+  printf '%s' "$b"
+}
+
 port_owner() {
   local p="$1"
   ss -tlnp 2>/dev/null | awk -v p=":${p}$" '$4 ~ p' | head -n 1 || true
@@ -152,6 +166,38 @@ if [ "$RUN_WIZARD" -eq 1 ]; then
       echo "  Gufo CLI: NOT FOUND in PATH or ~/.local/state/gufo-*/bin/gufo"
       echo "            You can still install Gufo Control now, then install Gufo from:"
       echo "            https://github.com/gufo-org/gufo"
+    fi
+
+    DETECTED_NIX="$(detect_nix_bin)"
+    if [ -n "$DETECTED_NIX" ]; then
+      NIX_VER="$("$DETECTED_NIX" --version 2>/dev/null | head -n 1 || echo "installed")"
+      echo "  Nix:      ${DETECTED_NIX} (${NIX_VER})"
+      NIX_CFG_DUMP="$("$DETECTED_NIX" --extra-experimental-features "nix-command flakes" config show 2>/dev/null || true)"
+      NIX_EXP="$(printf '%s\n' "$NIX_CFG_DUMP" | awk -F' = ' '/^experimental-features = / {print $2; exit}')"
+      if [[ "$NIX_EXP" != *"nix-command"* || "$NIX_EXP" != *"flakes"* ]]; then
+        echo "            Note: 'nix-command flakes' is not enabled in nix.conf (Gufo Control passes"
+        echo "            the flags automatically, but manual 'nix' commands need it in nix.conf)."
+        if ask_yn "            Enable 'nix-command flakes' in ~/.config/nix/nix.conf?" "Y"; then
+          mkdir -p "$HOME/.config/nix"
+          if ! grep -qE '^\s*experimental-features\s*=' "$HOME/.config/nix/nix.conf" 2>/dev/null; then
+            printf '\nexperimental-features = nix-command flakes\n' >> "$HOME/.config/nix/nix.conf"
+            echo "            Added experimental-features to ~/.config/nix/nix.conf"
+          fi
+        fi
+      fi
+      if [ -S /nix/var/nix/daemon-socket/socket ]; then
+        NIX_SUBS="$(printf '%s\n' "$NIX_CFG_DUMP" | awk -F' = ' '/^(extra-)?substituters = / {printf "%s ", $2}')"
+        NIX_TRUSTED="$(printf '%s\n' "$NIX_CFG_DUMP" | awk -F' = ' '/^trusted-users = / {print $2; exit}')"
+        CUR_USER="$(id -un)"
+        if [[ "$NIX_SUBS" != *"gufo.cachix.org"* && " $NIX_TRUSTED " != *" $CUR_USER "* && " $NIX_TRUSTED " != *" * "* ]]; then
+          echo "            WARNING: Multi-user nix-daemon does not trust '${CUR_USER}' for gufo.cachix.org."
+          echo "            To avoid hours-long source builds on Gufo updates, add to /etc/nix/nix.conf:"
+          echo "              trusted-users = root ${CUR_USER}"
+          echo "            then run: sudo systemctl restart nix-daemon"
+        fi
+      fi
+    else
+      echo "  Nix:      not found (optional — only needed for built-in Gufo self-updates)"
     fi
 
     INSTALLED_MODELS="$("$PYTHON_BIN" -c '
