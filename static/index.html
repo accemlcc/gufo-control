@@ -210,10 +210,10 @@ const I18N = {
 en: {
   appver: "v{v} · :{port}",
   v_gufo_ok: "gufo {v} up to date", v_gufo_upd: "gufo update {latest} available",
-  v_ram: "RAM {a}/{t} GiB free", v_gpu: "GPU {p}%", v_active: "{n} unit active", v_active_pl: "{n} units active",
+  v_ram: "RAM {a}/{t} GiB free", v_gpu: "VRAM {p}%", v_active: "{n} unit active", v_active_pl: "{n} units active",
   stand: "As of {ts}", loading: " · loading…", loading_short: " · loading…", scanning: " · scanning…",
   h_act: "Active now", hero_none: "Nothing loaded — load a model from the table below.",
-  res_ram: "RAM", res_gpu: "GPU (GTT share)", res_ports: "Ports 8000–8999",
+  res_ram: "RAM", res_gpu: "GPU memory (VRAM)", res_gpu_load: "GPU load", res_ports: "Ports 8000–8999",
   res_free: "{a} / {t} GiB free", res_used: "used {u} GiB ({p}%) · swap {su}/{st} GiB", res_fail: "RAM measurement failed.",
   pid_unknown: "PID unknown",
   f_all: "all", f_active: "active", f_inactive: "inactive",
@@ -249,10 +249,10 @@ en: {
 de: {
   appver: "v{v} · :{port}",
   v_gufo_ok: "gufo {v} aktuell", v_gufo_upd: "gufo-Update {latest} verfügbar",
-  v_ram: "RAM {a}/{t} GiB frei", v_gpu: "GPU {p}%", v_active: "{n} Unit aktiv", v_active_pl: "{n} Units aktiv",
+  v_ram: "RAM {a}/{t} GiB frei", v_gpu: "VRAM {p}%", v_active: "{n} Unit aktiv", v_active_pl: "{n} Units aktiv",
   stand: "Stand {ts}", loading: " · Daten laden…", loading_short: " · lädt…", scanning: " · scannt…",
   h_act: "Aktiv gerade", hero_none: "Nichts geladen — Modell in der Tabelle unten laden.",
-  res_ram: "RAM", res_gpu: "GPU (GTT-Anteil)", res_ports: "Ports 8000–8999",
+  res_ram: "RAM", res_gpu: "GPU-Speicher (VRAM)", res_gpu_load: "GPU-Last", res_ports: "Ports 8000–8999",
   res_free: "{a} / {t} GiB frei", res_used: "belegt {u} GiB ({p}%) · Swap {su}/{st} GiB", res_fail: "RAM-Messung fehlgeschlagen.",
   pid_unknown: "PID unbekannt",
   f_all: "alle", f_active: "aktiv", f_inactive: "inaktiv",
@@ -335,7 +335,7 @@ function renderVerdict(){
     h+='<span class="vchip">'+esc(t("v_ram",{a:g1(m.mem_available_gib),t:g1(m.mem_total_gib)}))+'</span>';
   }
   if(r.vram_pct!=null){
-    h+='<span class="vchip'+(r.vram_pct>=90?" warn":"")+'">GPU '+r.vram_pct+' %</span>';
+    h+='<span class="vchip'+(r.vram_pct>=90?" warn":"")+'">'+esc(t("v_gpu",{p:r.vram_pct}))+'</span>';
   }
   const n=(S.units||[]).filter(x=>x.active==="active"||x.active==="activating").length;
   h+='<span class="vchip acc">'+esc(n===1?t("v_active",{n}):t("v_active_pl",{n}))+'</span>';
@@ -403,6 +403,8 @@ function renderRes(){
   h+='<div class="rowline" style="margin-top:14px"><span class="seclabel" style="margin:0">'+esc(t("res_gpu"))+'</span>'
     +'<b class="num"'+(vp!=null&&vp>=90?' style="color:var(--warn-text)"':'')+'>'+(vp!=null?vp+" %":"n/a")+'</b></div>';
   if(vp!=null) h+='<div class="bar"><i class="'+(vp>=90?"warn":"")+'" style="width:'+vp+'%"></i></div>';
+  const gp=r.gpu_busy_pct;
+  if(gp!=null) h+='<div class="rowline" style="margin-top:6px"><span class="seclabel" style="margin:0">'+esc(t("res_gpu_load"))+'</span><b class="num">'+gp+' %</b></div>';
   const ports=Object.entries(r.ports||{});
   h+='<div class="rowline" style="margin-top:12px"><span class="seclabel" style="margin:0">'+esc(t("res_ports"))+'</span><b class="num">'+ports.length+'</b></div><div>';
   for(const [p,v] of ports){

@@ -601,6 +601,17 @@ def vram_pct() -> tuple:
     return int(m.group(1)), None
 
 
+def gpu_busy_pct() -> tuple:
+    """Compute-Last aus sysfs (amdgpu gpu_busy_percent); rocm-smi meldet auf
+    diesem System 'Memory Activity: N/A'. (None, None) wenn nicht verfuegbar."""
+    for p in sorted(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")):
+        try:
+            return int(p.read_text().strip()), None
+        except (OSError, ValueError):
+            continue
+    return None, None
+
+
 def port_map() -> tuple:
     rc, out, err = run(["ss", "-tlnp"], timeout=10)
     if rc != 0:
@@ -1998,6 +2009,7 @@ def build_status() -> dict:
 
     mem = mem_info()
     vp, verr = vram_pct()
+    gp, _ = gpu_busy_pct()
     if verr:
         errors.append({"ts": now_ts(), "msg": f"VRAM: {verr}"})
     ports, perr = port_map()
@@ -2111,7 +2123,7 @@ def build_status() -> dict:
         "ts": now_ts(),
         "app": {"version": APP_VERSION, "port": APP_PORT, "host": APP_HOST},
         "errors": errors[-10:],
-        "resources": {"mem": mem, "vram_pct": vp,
+        "resources": {"mem": mem, "vram_pct": vp, "gpu_busy_pct": gp,
                       "ports": {str(p): v for p, v in sorted(ports.items())
                                 if 8000 <= p <= 8999}},
         "gufo": {
