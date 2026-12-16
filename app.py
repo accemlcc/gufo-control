@@ -105,7 +105,6 @@ MSG = {
                "RAM availability is decisive, but it is tight."),
         "de": ("GPU-Auslastung aktuell {vp}% (>= {pct}%) — gufo nutzt GTT (geteiltes RAM); "
                "maßgebend ist die RAM-Verfügbarkeit, aber die Lage ist knapp.")},
-    "vram-err": {"en": "VRAM measurement: {err}", "de": "VRAM-Messung: {err}"},
     "mem-fail": {
         "en": ("RAM measurement failed (/proc/meminfo) — headroom check skipped; "
                "the load attempt may still fail."),
@@ -439,7 +438,7 @@ APP_HOST = CFG["app"].get("host", "127.0.0.1")
 RES = CFG.get("resources", {})
 HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
 RESERVE_GIB = float(RES.get("reserve_gib", 8))
-VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
+VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))  # Schwelle fuer GPU-GTT-Anteil
 SWAP_HEADROOM = bool(RES.get("swap_headroom", True))
 STRICT_HEADROOM = bool(RES.get("strict", False))
 HELPER_CFG: dict = CFG.get("helper") or {}
@@ -591,14 +590,26 @@ def mem_info() -> dict | None:
             "swap_total_gib": gib(st), "swap_used_gib": gib(st - sf)}
 
 
-def vram_pct() -> tuple:
-    rc, out, err = run(["rocm-smi", "--showmemuse"], timeout=15)
-    if rc != 0:
-        return None, (err or out or "rocm-smi failed").strip()[:200]
-    m = re.search(r"VRAM%\):\s*(\d+)", out)
-    if not m:
-        return None, "rocm-smi: VRAM % line not found"
-    return int(m.group(1)), None
+def gpu_mem() -> dict:
+    """amdgpu memory pools aus sysfs. VRAM = kleiner dedizierter Sichtbarer-Pool
+    (~1 GiB auf diesem Host, naehern konstant -> als Last-Anzeige wertlos);
+    GTT = geteiltes System-Memory, in dem gufo-Gewichte/KV tatsächlich liegen
+    (daehlt daher im RAM-Budget). rocm-smi 'VRAM%' bezieht sich auf den 1-GiB-Pool."""
+    G = 2**30
+    for base in sorted(Path("/sys/class/drm").glob("card*/device")):
+        try:
+            vt = int((base / "mem_info_vram_total").read_text())
+            vu = int((base / "mem_info_vram_used").read_text())
+            gt = int((base / "mem_info_gtt_total").read_text())
+            gu = int((base / "mem_info_gtt_used").read_text())
+        except (OSError, ValueError):
+            continue
+        return {"vram_used_gib": round(vu / G, 1), "vram_total_gib": round(vt / G, 1),
+                "vram_pct": round(vu / vt * 100) if vt else None,
+                "gtt_used_gib": round(gu / G, 1), "gtt_total_gib": round(gt / G, 1),
+                "gtt_pct": round(gu / gt * 100) if gt else None}
+    return {"vram_used_gib": None, "vram_total_gib": None, "vram_pct": None,
+            "gtt_used_gib": None, "gtt_total_gib": None, "gtt_pct": None}
 
 
 def gpu_busy_pct() -> tuple:
@@ -1428,11 +1439,9 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
         hb, hw = _headroom_check(entry_eff, mem_info(), active_other, lang)
         res["blocking"] += hb
         res["warnings"] += hw
-        vp, verr = vram_pct()
-        if vp is not None and vp >= VRAM_WARN_PCT:
-            res["warnings"].append(msg("gpu-warn", lang, vp=vp, pct=VRAM_WARN_PCT))
-        if verr:
-            res["warnings"].append(msg("vram-err", lang, err=verr))
+        gm = gpu_mem()
+        if gm["gtt_pct"] is not None and gm["gtt_pct"] >= VRAM_WARN_PCT:
+            res["warnings"].append(msg("gpu-warn", lang, vp=gm["gtt_pct"], pct=VRAM_WARN_PCT))
         res["ok"] = not res["blocking"]
         return res
 
@@ -2008,10 +2017,8 @@ def build_status() -> dict:
         errors = list(ERRORS)
 
     mem = mem_info()
-    vp, verr = vram_pct()
+    gm = gpu_mem()
     gp, _ = gpu_busy_pct()
-    if verr:
-        errors.append({"ts": now_ts(), "msg": f"VRAM: {verr}"})
     ports, perr = port_map()
     if perr:
         errors.append({"ts": now_ts(), "msg": f"Ports: {perr}"})
@@ -2123,7 +2130,7 @@ def build_status() -> dict:
         "ts": now_ts(),
         "app": {"version": APP_VERSION, "port": APP_PORT, "host": APP_HOST},
         "errors": errors[-10:],
-        "resources": {"mem": mem, "vram_pct": vp, "gpu_busy_pct": gp,
+        "resources": {"mem": mem, "gpu": gm, "gpu_busy_pct": gp,
                       "ports": {str(p): v for p, v in sorted(ports.items())
                                 if 8000 <= p <= 8999}},
         "gufo": {
@@ -2516,7 +2523,9 @@ def _helper_prompt(lang: str) -> str:
             f"Current facts: gufo binary {gufo_bin()}; headroom factor {HEADROOM_FACTOR}, "
             f"reserve {RESERVE_GIB} GiB; swap-as-headroom {SWAP_HEADROOM}; "
             f"strict mode {STRICT_HEADROOM}; RAM free {res.get('mem', {}).get('mem_available_gib')} GiB; "
-            f"GPU {res.get('vram_pct')}%; helper endpoints: {eps}.\n"
+                    f"GPU GTT {res['gpu'].get('gtt_used_gib')}/{res['gpu'].get('gtt_total_gib')} GiB "
+                    f"({res['gpu'].get('gtt_pct')}%), busy {res.get('gpu_busy_pct')}%; "
+                    f"helper endpoints: {eps}.\n"
             f"Managed models:\n" + "\n".join(man) + "\n"
             "STRIX HALO RAM/VRAM & BIOS REFERENCE (verified facts):\n"
             "- Direct reboot into UEFI/BIOS without key-mashing: Linux: `systemctl reboot --firmware-setup` | Windows (Admin terminal): `shutdown /r /fw /t 0`.\n"

@@ -210,10 +210,10 @@ const I18N = {
 en: {
   appver: "v{v} · :{port}",
   v_gufo_ok: "gufo {v} up to date", v_gufo_upd: "gufo update {latest} available",
-  v_ram: "RAM {a}/{t} GiB free", v_gpu: "VRAM {p}%", v_active: "{n} unit active", v_active_pl: "{n} units active",
+  v_ram: "RAM {a}/{t} GiB free", v_gpu: "GTT {p}%", v_active: "{n} unit active", v_active_pl: "{n} units active",
   stand: "As of {ts}", loading: " · loading…", loading_short: " · loading…", scanning: " · scanning…",
   h_act: "Active now", hero_none: "Nothing loaded — load a model from the table below.",
-  res_ram: "RAM", res_gpu: "GPU memory (VRAM)", res_gpu_load: "GPU load", res_ports: "Ports 8000–8999",
+  res_ram: "RAM", res_gpu: "GPU memory (GTT, shared)", res_gpu_vram: "dedicated VRAM pool {u}/{t} GiB ({p}%)", res_gpu_load: "GPU load", res_ports: "Ports 8000–8999",
   res_free: "{a} / {t} GiB free", res_used: "used {u} GiB ({p}%) · swap {su}/{st} GiB", res_fail: "RAM measurement failed.",
   pid_unknown: "PID unknown",
   f_all: "all", f_active: "active", f_inactive: "inactive",
@@ -249,10 +249,10 @@ en: {
 de: {
   appver: "v{v} · :{port}",
   v_gufo_ok: "gufo {v} aktuell", v_gufo_upd: "gufo-Update {latest} verfügbar",
-  v_ram: "RAM {a}/{t} GiB frei", v_gpu: "VRAM {p}%", v_active: "{n} Unit aktiv", v_active_pl: "{n} Units aktiv",
+  v_ram: "RAM {a}/{t} GiB frei", v_gpu: "GTT {p}%", v_active: "{n} Unit aktiv", v_active_pl: "{n} Units aktiv",
   stand: "Stand {ts}", loading: " · Daten laden…", loading_short: " · lädt…", scanning: " · scannt…",
   h_act: "Aktiv gerade", hero_none: "Nichts geladen — Modell in der Tabelle unten laden.",
-  res_ram: "RAM", res_gpu: "GPU-Speicher (VRAM)", res_gpu_load: "GPU-Last", res_ports: "Ports 8000–8999",
+  res_ram: "RAM", res_gpu: "GPU-Speicher (GTT, geteilt)", res_gpu_vram: "dedizierter VRAM-Pool {u}/{t} GiB ({p}%)", res_gpu_load: "GPU-Last", res_ports: "Ports 8000–8999",
   res_free: "{a} / {t} GiB frei", res_used: "belegt {u} GiB ({p}%) · Swap {su}/{st} GiB", res_fail: "RAM-Messung fehlgeschlagen.",
   pid_unknown: "PID unbekannt",
   f_all: "alle", f_active: "aktiv", f_inactive: "inaktiv",
@@ -334,8 +334,9 @@ function renderVerdict(){
   if(m){
     h+='<span class="vchip">'+esc(t("v_ram",{a:g1(m.mem_available_gib),t:g1(m.mem_total_gib)}))+'</span>';
   }
-  if(r.vram_pct!=null){
-    h+='<span class="vchip'+(r.vram_pct>=90?" warn":"")+'">'+esc(t("v_gpu",{p:r.vram_pct}))+'</span>';
+  const gm=r.gpu||{};
+  if(gm.gtt_pct!=null){
+    h+='<span class="vchip'+(gm.gtt_pct>=90?" warn":"")+'">'+esc(t("v_gpu",{p:gm.gtt_pct}))+'</span>';
   }
   const n=(S.units||[]).filter(x=>x.active==="active"||x.active==="activating").length;
   h+='<span class="vchip acc">'+esc(n===1?t("v_active",{n}):t("v_active_pl",{n}))+'</span>';
@@ -399,10 +400,12 @@ function renderRes(){
     h+='<div class="bar"><i class="'+cls+'" style="width:'+pct+'%"></i></div>';
     h+='<div class="sub">'+esc(t("res_used",{u:used,p:pct,su:g1(m.swap_used_gib),st:m.swap_total_gib}))+'</div>';
   } else h+='<div class="warnbox">'+t("res_fail")+'</div>';
-  const vp=r.vram_pct;
+  const gm=r.gpu||{};
+  const gtp=gm.gtt_pct, gtu=gm.gtt_used_gib, gtt=gm.gtt_total_gib;
   h+='<div class="rowline" style="margin-top:14px"><span class="seclabel" style="margin:0">'+esc(t("res_gpu"))+'</span>'
-    +'<b class="num"'+(vp!=null&&vp>=90?' style="color:var(--warn-text)"':'')+'>'+(vp!=null?vp+" %":"n/a")+'</b></div>';
-  if(vp!=null) h+='<div class="bar"><i class="'+(vp>=90?"warn":"")+'" style="width:'+vp+'%"></i></div>';
+    +'<b class="num"'+(gtp!=null&&gtp>=90?' style="color:var(--warn-text)"':'')+'>'+(gtu!=null?gtu+" / "+gtt+" GiB":"n/a")+'</b></div>';
+  if(gtp!=null) h+='<div class="bar"><i class="'+(gtp>=90?"warn":"")+'" style="width:'+gtp+'%"></i></div>';
+  if(gm.vram_pct!=null) h+='<div class="sub">'+esc(t("res_gpu_vram",{u:gm.vram_used_gib,t:gm.vram_total_gib,p:gm.vram_pct}))+'</div>';
   const gp=r.gpu_busy_pct;
   if(gp!=null) h+='<div class="rowline" style="margin-top:6px"><span class="seclabel" style="margin:0">'+esc(t("res_gpu_load"))+'</span><b class="num">'+gp+' %</b></div>';
   const ports=Object.entries(r.ports||{});
