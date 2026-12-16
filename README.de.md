@@ -2,6 +2,8 @@
 
 Schlanke lokale Web-Oberfläche (`http://127.0.0.1:8788`) zur Steuerung eines [Gufo](https://github.com/gufo-org/gufo)-Serve-Stacks unter Linux (`systemd --user`) — gebaut mit **Python-Stdlib + PyYAML** und reinem HTML/JS, ohne Node, ohne Docker und ohne Build-Schritt.
 
+![Gufo Control — Dashboard](screenshot-en.png)
+
 *English version: [README.md](README.md)*
 
 ---

@@ -2,6 +2,8 @@
 
 Lightweight local web UI (`http://127.0.0.1:8788`) for managing a [Gufo](https://github.com/gufo-org/gufo) serving stack on Linux (`systemd --user`), built with **Python stdlib + PyYAML** and vanilla HTML/JS — no Node, no Docker, no build step.
 
+![Gufo Control — dashboard](screenshot-en.png)
+
 *Deutsche Version: [README.de.md](README.de.md)*
 
 ---
