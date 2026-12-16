@@ -5,132 +5,195 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gufo Control</title>
 <style>
-:root{--bg:#12151a;--card:#1a1f27;--fg:#e7ebf0;--muted:#98a2b3;--border:#2b323d;
---ok:#3fb950;--warn:#d29922;--err:#f85149;--accent:#58a6ff;--chip:#232a35}
+/* Dark-first token scale (measured set: page/card/raised one step lighter each,
+   borders quiet, four text tones all >= 4.5:1 on --page). */
+:root{
+  --page:#101010; --surface:#161616; --raised:#1c1c1c; --sunken:#0d0d0d;
+  --hover:#1f1f1f; --line:#262626; --line-strong:#333333;
+  --ink:#ededed; --body:#d6d6d6; --muted:#999999; --faint:#8f8f8f;
+  --accent:#6aa2ff; --accent-solid:#1d5bd8; --accent-soft:rgba(106,162,255,.14);
+  --ok:#1ec47e; --ok-soft:#162a22; --ok-text:#4ade80;
+  --warn:#d68a14; --warn-soft:#413319; --warn-text:#f1ad41;
+  --err:#e56165; --err-soft:#411c19; --err-text:#f87171;
+  --auto-soft:#18273c; --auto-text:#93c5fd;
+  --chip:#1c1c1c; --mono:ui-monospace,Menlo,Consolas,monospace;
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:baseline;padding:12px 20px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg);z-index:5}
-h1{font-size:17px;margin:0}
-h2{font-size:14px;margin:0 0 10px;color:var(--fg)}
-h2 .muted{font-weight:400}
-.muted{color:var(--muted);font-size:12.5px}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;padding:14px 20px 40px;align-items:start}
-.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:13px 15px;min-width:0}
+body{margin:0;background:var(--page);color:var(--body);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#topbar{position:sticky;top:0;z-index:20;background:var(--page);border-bottom:1px solid var(--line)}
+header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:10px 20px}
+h1{font-size:16px;margin:0;color:var(--ink);letter-spacing:.01em}
+h1 .appv{font-size:11.5px;font-weight:400;color:var(--faint);margin-left:8px}
+#verdict{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-left:6px}
+.vchip{display:inline-flex;gap:6px;align-items:center;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--raised);border:1px solid var(--line);color:var(--body);white-space:nowrap}
+.vchip.ok{background:var(--ok-soft);color:var(--ok-text);border-color:transparent}
+.vchip.warn{background:var(--warn-soft);color:var(--warn-text);border-color:transparent}
+.vchip.acc{background:var(--accent-soft);color:var(--accent);border-color:transparent}
+#ts{margin-left:auto;color:var(--faint);font-size:12px;white-space:nowrap}
+#langbtn{margin-left:10px}
+#tabs{display:flex;gap:6px;padding:0 20px 10px}
+.tabbtn{background:transparent;border:1px solid var(--line);color:var(--muted);padding:5px 16px;border-radius:8px;cursor:pointer;font:inherit;font-size:13px}
+.tabbtn:hover{color:var(--body);background:var(--raised)}
+.tabbtn.on{background:var(--accent-soft);border-color:transparent;color:var(--accent);font-weight:600}
+main{padding:16px 20px 48px;max-width:1280px;margin:0 auto}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;min-width:0}
 .card.wide{grid-column:1/-1}
-.pair{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;align-items:start}
+.hero{display:grid;grid-template-columns:1.25fr 1fr;gap:16px;align-items:stretch}
+@media (max-width:900px){.hero{grid-template-columns:1fr}}
+.seclabel{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);font-weight:600;margin:0 0 10px}
+.kpi{font-size:26px;font-weight:700;color:var(--ink);font-variant-numeric:tabular-nums;line-height:1.15}
+.kpi small{font-size:13px;font-weight:400;color:var(--muted)}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin:6px 0 2px}
+.bar>i{display:block;height:100%;background:var(--accent);border-radius:4px}
+.bar>i.warn{background:var(--warn)}.bar>i.err{background:var(--err)}
+.sub{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
+.rowline{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px}
 .ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-block;max-width:100%;vertical-align:bottom}
 .twrap{overflow-x:auto}
 table{border-collapse:collapse;width:100%;font-size:13px}
-th{color:var(--muted);text-align:left;font-weight:600;padding:4px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
-td{padding:5px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);text-align:left;font-weight:600;font-size:11px;letter-spacing:.07em;text-transform:uppercase;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:middle;color:var(--body)}
 tr:last-child td{border-bottom:none}
+tbody tr:hover td{background:var(--hover)}
+td.num,th.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.active>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+tr.exp td{background:var(--sunken);color:var(--muted);font-size:12.5px}
 .nw{white-space:nowrap}
-.clamp2,.clamp3{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}
-.clamp2{-webkit-line-clamp:2}.clamp3{-webkit-line-clamp:3}
-.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;font-weight:600;white-space:nowrap}
-.b-ok{background:#12261a;color:var(--ok);border:1px solid #1d4429}
-.b-err{background:#2d1416;color:var(--err);border:1px solid #58201f}
-.b-warn{background:#2b2110;color:var(--warn);border:1px solid #57431a}
-.b-idle{background:var(--chip);color:var(--muted);border:1px solid var(--border)}
-.b-ro{background:var(--chip);color:var(--muted);border:1px dashed var(--border)}
-button{background:var(--chip);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 10px;font:12.5px system-ui;cursor:pointer;white-space:nowrap}
-button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.uname{font-weight:600;color:var(--ink);white-space:nowrap}
+.ulabel{color:var(--muted);font-size:12px;display:block;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}.dot.idle{background:var(--line-strong)}
+.st{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.st.ok{background:var(--ok-soft);color:var(--ok-text)}
+.st.warn{background:var(--warn-soft);color:var(--warn-text)}
+.st.err{background:var(--err-soft);color:var(--err-text)}
+.st.idle{background:var(--raised);color:var(--muted)}
+.st.ro{background:transparent;color:var(--muted);border:1px dashed var(--line-strong)}
+.st.auto{background:var(--auto-soft);color:var(--auto-text)}
+button{background:var(--raised);color:var(--body);border:1px solid var(--line-strong);border-radius:8px;padding:6px 12px;font:12.5px system-ui;cursor:pointer;white-space:nowrap;min-height:30px}
+button:hover:not(:disabled){background:var(--hover);border-color:var(--accent);color:var(--accent)}
 button:disabled{opacity:.45;cursor:not-allowed}
 button.danger:hover:not(:disabled){border-color:var(--err);color:var(--err)}
-button.primary{background:#1f3350;border-color:#2d4d7a;color:#cfe4ff}
-.bar{height:10px;background:var(--chip);border-radius:5px;overflow:hidden;margin:4px 0 2px}
-.bar>i{display:block;height:100%;background:var(--accent)}
-.bar>i.warn{background:var(--warn)}.bar>i.err{background:var(--err)}
-.kv{display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:2px 0}
-.kv b{font-weight:600}
-.kv b.warn{color:var(--warn)}
-.errors{margin:10px 20px 0}
-.errors .card{border-color:#58201f;background:#231416}
-pre{background:#0d1015;border:1px solid var(--border);border-radius:6px;padding:8px;overflow:auto;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;max-height:300px;white-space:pre-wrap;word-break:break-word}
-select{background:var(--chip);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 8px;font:12.5px system-ui}
+button.primary{background:var(--accent-solid);border-color:var(--accent-solid);color:#fff;font-weight:600}
+button.primary:hover:not(:disabled){background:#2f6ae8;border-color:#2f6ae8;color:#fff}
+.errors{margin:12px 20px 0;max-width:1280px}
+.errors .card{border-color:var(--err-soft);background:var(--err-soft)}
+.errors .card b{color:var(--err-text)}
+pre{background:var(--sunken);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;font:12px/1.45 var(--mono);max-height:300px;white-space:pre-wrap;word-break:break-word;color:var(--body)}
+select{background:var(--raised);color:var(--body);border:1px solid var(--line-strong);border-radius:8px;padding:5px 8px;font:12.5px system-ui;min-height:30px}
+.fchips{display:inline-flex;gap:6px;margin-left:12px}
+.fchip{background:transparent;border:1px solid var(--line);color:var(--muted);border-radius:999px;padding:3px 12px;font:12px system-ui;cursor:pointer;min-height:26px}
+.fchip.on{background:var(--accent-soft);border-color:transparent;color:var(--accent);font-weight:600}
+details.card>summary,.card>details>summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600;list-style:none}
+details.card>summary::-webkit-details-marker{display:none}
+details.card>summary::before{content:"▸ ";color:var(--muted)}
+details[open].card>summary::before{content:"▾ "}
+details.card>summary:hover{color:var(--ink)}
+details.card[open]>summary{margin-bottom:12px}
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:50;padding:20px}
-.modal{background:var(--card);border:1px solid var(--border);border-radius:10px;max-width:760px;width:100%;max-height:88vh;overflow:auto;padding:18px 20px}
-.modal h3{margin:0 0 10px;font-size:15px}
+.modal{background:var(--surface);border:1px solid var(--line-strong);border-radius:12px;max-width:760px;width:100%;max-height:88vh;overflow:auto;padding:18px 20px}
+.modal h3{margin:0 0 10px;font-size:15px;color:var(--ink)}
 .sum{margin:8px 0;padding-left:18px}
 .sum li{margin:3px 0}
-.warnbox{background:#2b2110;border:1px solid #57431a;border-radius:6px;padding:8px 10px;margin:8px 0;font-size:13px}
+.warnbox{background:var(--warn-soft);border:1px solid transparent;border-radius:8px;padding:9px 12px;margin:8px 0;font-size:13px;color:var(--warn-text)}
 .warnbox ul{margin:4px 0 0 16px;padding:0}
-.blockbox{background:#2d1416;border:1px solid #58201f;border-radius:6px;padding:8px 10px;margin:8px 0;font-size:13px}
+.blockbox{background:var(--err-soft);border:1px solid transparent;border-radius:8px;padding:9px 12px;margin:8px 0;font-size:13px;color:var(--err-text)}
 .blockbox ul{margin:4px 0 0 16px;padding:0}
-label.ack{display:block;margin:5px 0;font-size:13px}
+label.ack{display:block;margin:6px 0;font-size:13px}
 .jobs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.pbar{display:inline-block;width:140px;height:8px;background:#2a3140;border-radius:4px;vertical-align:middle;overflow:hidden}
-.pfill{display:block;height:100%;background:var(--accent,#4da3ff);transition:width .5s}
-.job{background:var(--chip);border:1px solid var(--border);border-radius:6px;padding:4px 10px;font-size:12.5px}
+.pbar{display:inline-block;width:140px;height:8px;background:var(--line);border-radius:4px;vertical-align:middle;overflow:hidden}
+.pfill{display:block;height:100%;background:var(--accent);transition:width .5s}
+.job{background:var(--raised);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12.5px}
 .spin{color:var(--muted);font-size:12.5px;font-style:italic}
 a{color:var(--accent)}
-details summary{cursor:pointer;color:var(--accent);font-size:13px}
-code{background:var(--chip);padding:0 4px;border-radius:4px;font-size:12.5px;white-space:nowrap}
-.chip{display:inline-block;background:var(--chip);border:1px solid var(--border);border-radius:6px;padding:2px 8px;margin:2px 6px 2px 0;font-size:12.5px;white-space:nowrap}
-.chip .muted{font-size:11.5px}
-.b-auto{background:#18273c;color:#93c5fd;border:1px solid #2b456b}
-#tabs{display:flex;gap:6px;margin:8px 0}
-.tabbtn{background:var(--chip);border:1px solid var(--border);color:inherit;padding:6px 14px;border-radius:8px;cursor:pointer;font:inherit}
-.tabbtn.on{background:var(--accent);border-color:var(--accent);color:#fff}
+a:hover{color:var(--ink)}
+code{background:var(--raised);padding:1px 5px;border-radius:5px;font-size:12.5px;white-space:nowrap;font-family:var(--mono)}
+.chip{display:inline-block;background:var(--raised);border:1px solid var(--line);border-radius:7px;padding:2px 8px;margin:2px 6px 2px 0;font-size:12px;white-space:nowrap;font-family:var(--mono)}
+.chip .muted{font-size:11.5px;font-family:system-ui}
+.muted{color:var(--muted);font-size:12.5px}
+.kv{display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:3px 0}
+.kv b{font-weight:600;color:var(--ink)}
+.kv b.warn{color:var(--warn-text)}
+#jobline{margin:8px 2px 0;font-size:12.5px}
+/* chat */
 #chatlog{display:flex;flex-direction:column;gap:8px;max-height:62vh;overflow-y:auto;padding:6px 2px}
-.cb{border:1px solid var(--border);border-radius:8px;padding:8px 10px;max-width:92%}
-.cb.user{align-self:flex-end;background:rgba(31,111,235,.12)}
-.cb.helper{align-self:flex-start;background:var(--chip)}
-.cbrole{font-size:11px;opacity:.7;margin-bottom:4px}
-.cbtext{white-space:pre-wrap;word-break:break-word}
-.chattool{font-size:12px;opacity:.85}
-.chatprop{border:1px solid var(--accent);border-radius:8px;padding:8px 10px}
-.chatprop pre{max-height:160px;overflow:auto;font-size:12px;margin:6px 0;white-space:pre-wrap}
-.chatprop .propold{background:rgba(248,81,73,.12)}
-.chatprop .propnew{background:rgba(63,185,80,.12)}
+.cb{border:1px solid var(--line);border-radius:10px;padding:9px 12px;max-width:92%}
+.cb.user{align-self:flex-end;background:var(--accent-soft);border-color:transparent}
+.cb.helper{align-self:flex-start;background:var(--raised)}
+.cbrole{font-size:11px;color:var(--muted);margin-bottom:4px}
+.cbtext{white-space:pre-wrap;word-break:break-word;color:var(--body)}
+.chattool{font-size:12px;color:var(--muted)}
+.chatprop{border:1px solid var(--accent);border-radius:10px;padding:9px 12px}
+.chatprop pre{max-height:160px;font-size:12px;margin:6px 0;white-space:pre-wrap}
+.chatprop .propold{background:var(--err-soft)}
+.chatprop .propnew{background:var(--ok-soft)}
 .chatrow{display:flex;gap:8px;margin-top:10px}
-.chatrow input{flex:1;background:var(--chip);border:1px solid var(--border);border-radius:8px;color:inherit;padding:8px 10px;font:inherit}
-.chatwelcome{border:1px solid #2b456b;background:rgba(31,111,235,.08);border-radius:10px;padding:12px 14px;line-height:1.5}
-.chatwelcome h3{margin:0 0 6px;font-size:14.5px;color:#cfe4ff}
+.chatrow input{flex:1;background:var(--raised);border:1px solid var(--line-strong);border-radius:8px;color:var(--body);padding:8px 12px;font:inherit;min-height:36px}
+.chatrow input:focus{border-color:var(--accent);outline:none}
+.chatwelcome{border:1px solid var(--auto-soft);background:var(--accent-soft);border-radius:10px;padding:12px 14px;line-height:1.5}
+.chatwelcome h3{margin:0 0 6px;font-size:14.5px;color:var(--ink)}
 .chatwelcome p{margin:4px 0;font-size:13px}
 .chatstarters{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
-.chatstarters button{background:var(--chip);border:1px solid var(--border);border-radius:999px;padding:5px 11px;font-size:12px;cursor:pointer}
-.chatstarters button:hover{border-color:var(--accent);color:#fff}
+.chatstarters button{background:var(--raised);border:1px solid var(--line-strong);border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer;min-height:28px}
+.chatstarters button:hover{border-color:var(--accent);color:var(--accent)}
 </style>
 </head>
 <body>
+<div id="topbar">
 <header>
-  <h1>Gufo Control</h1>
-  <span class="muted" id="appver"></span>
-  <span class="muted" id="gufover"></span>
-  <span id="upd-banner"></span>
-  <span class="muted" id="ts"></span>
-  <button id="langbtn" title="Language / Sprache" style="margin-left:auto">DE</button>
+  <h1>Gufo Control<span class="appv" id="appver"></span></h1>
+  <div id="verdict"></div>
+  <span id="ts"></span>
+  <button id="langbtn" title="Language / Sprache">DE</button>
 </header>
 <nav id="tabs">
   <button id="tabbtn-dash" class="tabbtn on">Dashboard</button>
   <button id="tabbtn-chat" class="tabbtn">Chat</button>
 </nav>
+</div>
 <div class="errors" id="errors"></div>
 <main>
 <div id="tab-dash">
-  <div class="pair">
-    <section class="card" id="sec-res"><h2 id="h-res">Resources</h2><div id="res"></div></section>
-    <section class="card" id="sec-upd"><h2 id="h-upd">gufo update</h2><div id="upd"></div></section>
+  <div class="hero">
+    <section class="card" id="sec-act"><p class="seclabel" id="h-act">Active now</p><div id="act"></div></section>
+    <section class="card" id="sec-res"><p class="seclabel" id="h-res">Resources</p><div id="res"></div></section>
   </div>
-  <section class="card wide" id="sec-svc"><h2 id="h-svc">Services / Units</h2><div id="svc"></div></section>
-  <section class="card wide"><h2><span id="h-models">Models — gufo store</span> <span class="muted" id="models-meta"></span></h2><div id="models"></div></section>
-  <section class="card wide"><h2><span id="h-disk">Models — on disk</span> <span class="muted" id="disk-meta"></span></h2><div id="disk"></div></section>
-  <section class="card wide"><h2><span id="h-ext">Extensions</span> <span class="muted" id="ext-meta"></span></h2><div id="ext"></div></section>
-  <section class="card wide"><h2><span id="h-log">Log</span> <select id="logsrc"></select> <button id="logrefresh">refresh</button></h2><pre id="logpane">–</pre></section>
-  <section class="card wide"><h2 id="h-jobs">Jobs &amp; actions (latest)</h2><div id="jobs"></div><pre id="eventpane" style="max-height:160px"></pre></section>
-  </div>
-  <div id="tab-chat" hidden>
-    <section class="card wide">
-      <h2><span id="h-chat">Helper Chat</span>
-        <button id="chatnew" style="margin-left:auto">new chat</button></h2>
-      <div id="chatlog"></div>
-      <div class="chatrow">
-        <input id="chatinput" type="text" placeholder="Ask the helper…" />
-        <button id="chatsend" class="primary">send</button>
-      </div>
-    </section>
-  </div>
+  <section class="card wide" id="sec-upd">
+    <div id="upd-line" class="rowline"></div>
+    <details id="upd-details"><summary id="upd-det-sum">Details</summary><div id="upd"></div></details>
+  </section>
+  <section class="card wide" id="sec-svc">
+    <p class="seclabel" id="h-svc">Services / Units<span class="fchips" id="svc-filter"></span></p>
+    <div id="svc"></div>
+    <p id="jobline" class="muted"></p>
+  </section>
+  <details class="card wide" id="sec-lib">
+    <summary id="h-lib">Models &amp; Extensions</summary>
+    <div class="twrap" id="models-wrap"><p class="seclabel"><span id="h-models">Models — gufo store</span> <span class="muted" id="models-meta"></span></p><div id="models"></div></div>
+    <div class="twrap" id="disk-wrap" style="margin-top:14px"><p class="seclabel"><span id="h-disk">Models — on disk</span> <span class="muted" id="disk-meta"></span></p><div id="disk"></div></div>
+    <div style="margin-top:14px"><p class="seclabel"><span id="h-ext">Extensions</span> <span class="muted" id="ext-meta"></span></p><div id="ext"></div></div>
+  </details>
+  <details class="card wide" id="sec-ops">
+    <summary id="h-ops">Actions &amp; Logs</summary>
+    <div id="jobs"></div>
+    <pre id="eventpane" style="max-height:140px;margin-top:10px"></pre>
+    <p class="rowline" style="margin-top:12px"><span class="seclabel" style="margin:0" id="h-log">Log</span>
+      <span><select id="logsrc"></select> <button id="logrefresh">refresh</button></span></p>
+    <pre id="logpane">–</pre>
+  </details>
+</div>
+<div id="tab-chat" hidden>
+  <section class="card wide">
+    <p class="seclabel"><span id="h-chat">Helper Chat</span>
+      <button id="chatnew" style="margin-left:12px">new chat</button></p>
+    <div id="chatlog"></div>
+    <div class="chatrow">
+      <input id="chatinput" type="text" placeholder="Ask the helper…" />
+      <button id="chatsend" class="primary">send</button>
+    </div>
+  </section>
+</div>
 </main>
 <div id="modal-root"></div>
 
@@ -140,28 +203,31 @@ let S = null;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const g1 = n => n == null ? null : Math.round(n * 10) / 10;   // Floating-Point-Müll raus
+let SVC_FILTER = "all";
 
 // ---------------- i18n ----------------
 const I18N = {
 en: {
-  appver: "App {v} · 127.0.0.1:{port}",
-  gufover: "gufo checkout {v} ({head})",
-  gufover_fallback: "gufo version: see below",
+  appver: "v{v} · :{port}",
+  v_gufo_ok: "gufo {v} up to date", v_gufo_upd: "gufo update {latest} available",
+  v_ram: "RAM {a}/{t} GiB free", v_gpu: "GPU {p}%", v_active: "{n} unit active", v_active_pl: "{n} units active",
   stand: "As of {ts}", loading: " · loading…", loading_short: " · loading…", scanning: " · scanning…",
-  upd_avail: "⬆ {latest} available (installed: {inst})", details: "Details", upd_ok: "gufo up to date ({latest})",
-  err_title: "Errors / notices:",
-  res_ram: "RAM (whole system, incl. GPU-GTT)", res_free: "{a} GiB free / {t} GiB",
-  res_used: "used {u} GiB ({p} %) · swap used {su}/{st} GiB", res_fail: "RAM measurement failed.",
-  res_gpu: "GPU (rocm-smi, share of occupied memory)", res_ports: "Listening ports (8000–8999)",
+  h_act: "Active now", hero_none: "Nothing loaded — load a model from the table below.",
+  res_ram: "RAM", res_gpu: "GPU (GTT share)", res_ports: "Ports 8000–8999",
+  res_free: "{a} / {t} GiB free", res_used: "used {u} GiB ({p}%) · swap {su}/{st} GiB", res_fail: "RAM measurement failed.",
   pid_unknown: "PID unknown",
-  svc_h: ["Unit","Status","Port","Model","Resident","RSS","Health","Action"],
+  f_all: "all", f_active: "active", f_inactive: "inactive",
+  svc_h: ["Unit","Status","Port","Resident","Health","Action"],
   b_active: "active", b_starting: "starting…", b_failed: "failed", b_inactive: "inactive", b_na: "n/a",
-  h_none: "no response", ro: "read-only", discovered: "(discovered)", est: "(est.)", job_running: "Job running",
+  h_none: "no response", ro: "read-only", discovered: "(discovered)", est: "(est.)", job_running: "job running",
+  row_model: "Model", row_log: "Log", row_details: "Details",
+  jobline_none: "No jobs in this session.", jobline: "Last job: {a} {tgt} — {s}",
   models_h: ["ID","Extension","Size","Status","Description"], install: "Install",
   disk_h: ["Path","Size"], more: "… {n} more (symlink layout: du does not count).",
-  ext_h: ["Name","Available","Description"], ext_avail: "available {v}",
+  ext_h: ["Name","Status","Description"], ext_avail: "available {v}",
   ext_avail_title: "Registry only — not installed", ext_upd: "Update needed",
   ext_newer: "newer {v} available", ext_newer_title: "Registry offers a newer version than the built-in one",
+  upd_avail: "⬆ {latest} available (installed: {inst})", upd_ok: "gufo up to date ({latest})",
   upd_checkout: "Checkout", upd_remote: "Remote", upd_latest: "Latest release", release: "Release",
   rel_fail: "n/a / error", rel_notes: "Release notes ({tag})", binaries: "Binaries",
   bin_h: ["Path","Version","In use"], upd_btn: "Check & install gufo update…",
@@ -181,24 +247,26 @@ en: {
   act_upd: "gufo update", lang_other: "DE",
 },
 de: {
-  appver: "App {v} · 127.0.0.1:{port}",
-  gufover: "gufo Checkout {v} ({head})",
-  gufover_fallback: "gufo-Version: s. unten",
+  appver: "v{v} · :{port}",
+  v_gufo_ok: "gufo {v} aktuell", v_gufo_upd: "gufo-Update {latest} verfügbar",
+  v_ram: "RAM {a}/{t} GiB frei", v_gpu: "GPU {p}%", v_active: "{n} Unit aktiv", v_active_pl: "{n} Units aktiv",
   stand: "Stand {ts}", loading: " · Daten laden…", loading_short: " · lädt…", scanning: " · scannt…",
-  upd_avail: "⬆ {latest} verfügbar (installiert: {inst})", details: "Details", upd_ok: "gufo aktuell ({latest})",
-  err_title: "Fehler/Meldungen:",
-  res_ram: "RAM (gesamtsystem, inkl. GPU-GTT)", res_free: "{a} GiB frei / {t} GiB",
-  res_used: "belegt {u} GiB ({p} %) · Swap belegt {su}/{st} GiB", res_fail: "RAM-Messung fehlgeschlagen.",
-  res_gpu: "GPU (rocm-smi, Anteil belegter Speicher)", res_ports: "Lauschende Ports (8000–8999)",
+  h_act: "Aktiv gerade", hero_none: "Nichts geladen — Modell in der Tabelle unten laden.",
+  res_ram: "RAM", res_gpu: "GPU (GTT-Anteil)", res_ports: "Ports 8000–8999",
+  res_free: "{a} / {t} GiB frei", res_used: "belegt {u} GiB ({p}%) · Swap {su}/{st} GiB", res_fail: "RAM-Messung fehlgeschlagen.",
   pid_unknown: "PID unbekannt",
-  svc_h: ["Unit","Status","Port","Modell","Resident","RSS","Health","Aktion"],
+  f_all: "alle", f_active: "aktiv", f_inactive: "inaktiv",
+  svc_h: ["Unit","Status","Port","Resident","Health","Aktion"],
   b_active: "aktiv", b_starting: "startet…", b_failed: "failed", b_inactive: "inaktiv", b_na: "n/a",
   h_none: "keine Antwort", ro: "read-only", discovered: "(entdeckt)", est: "(gesch.)", job_running: "Job läuft",
+  row_model: "Modell", row_log: "Log", row_details: "Details",
+  jobline_none: "Keine Jobs in dieser Sitzung.", jobline: "Letzter Job: {a} {tgt} — {s}",
   models_h: ["ID","Extension","Größe","Status","Beschreibung"], install: "Installieren",
   disk_h: ["Pfad","Größe"], more: "… {n} weitere (ggf. Symlink-Layout: du zählt nicht mit).",
-  ext_h: ["Name","Vorhanden","Beschreibung"], ext_avail: "verfügbar {v}",
+  ext_h: ["Name","Status","Beschreibung"], ext_avail: "verfügbar {v}",
   ext_avail_title: "Nur im Registry verfügbar — nicht installiert", ext_upd: "Update nötig",
   ext_newer: "neuere {v} verfügbar", ext_newer_title: "Registry bietet eine neuere Version als die eingebaute",
+  upd_avail: "⬆ {latest} verfügbar (installiert: {inst})", upd_ok: "gufo aktuell ({latest})",
   upd_checkout: "Checkout", upd_remote: "Remote", upd_latest: "Neuestes Release", release: "Release",
   rel_fail: "n/a / Fehler", rel_notes: "Release-Notizen ({tag})", binaries: "Binaries",
   bin_h: ["Pfad","Version","in Verwendung"], upd_btn: "gufo-Update prüfen & installieren…",
@@ -228,15 +296,16 @@ function t(k, kw) {
 function applyLang() {
   document.documentElement.lang = LANG;
   $("langbtn").textContent = t("lang_other");
-
+  $("h-act").textContent = t("h_act");
   $("h-res").textContent = LANG === "en" ? "Resources" : "Ressourcen";
-  $("h-upd").textContent = LANG === "en" ? "gufo update" : "gufo-Update";
-  $("h-svc").textContent = LANG === "en" ? "Services / Units" : "Services / Units";
+  $("h-svc").firstChild.textContent = LANG === "en" ? "Services / Units" : "Services / Units";
+  $("h-lib").textContent = LANG === "en" ? "Models & Extensions" : "Modelle & Extensions";
+  $("h-ops").textContent = LANG === "en" ? "Actions & Logs" : "Aktionen & Logs";
   $("h-models").textContent = LANG === "en" ? "Models — gufo store" : "Modelle — gufo-Store";
   $("h-disk").textContent = LANG === "en" ? "Models — on disk" : "Modelle — auf Platte";
   $("h-ext").textContent = "Extensions";
   $("h-log").textContent = "Log";
-  $("h-jobs").textContent = LANG === "en" ? "Jobs & actions (latest)" : "Jobs & Aktionen (letzte)";
+  $("upd-det-sum").textContent = t("row_details");
   $("logrefresh").textContent = t("log_refresh");
   $("tabbtn-dash").textContent = "Dashboard";
   $("tabbtn-chat").textContent = "Chat";
@@ -253,37 +322,26 @@ function api(path, opts) {
   }));
 }
 
-function badge(u){
-  const a=u.active, s=u.sub;
-  if(a==="active"&&s==="running") return '<span class="badge b-ok">'+t("b_active")+'</span>';
-  if(a==="activating") return '<span class="badge b-warn">'+t("b_starting")+'</span>';
-  if(a==="failed") return '<span class="badge b-err">'+t("b_failed")+'</span>';
-  if(a==="inactive"||a==="dead") return '<span class="badge b-idle">'+t("b_inactive")+'</span>';
-  if(u.load==="not-found") return '<span class="badge b-idle">'+t("b_na")+'</span>';
-  return '<span class="badge b-idle">'+esc(a||"?")+"/"+esc(s||"")+'</span>';
-}
-function healthy(u){
-  const h=u.healthy;
-  if(!h) return '<span class="muted">–</span>';
-  if(h.code===200) return '<span class="badge b-ok">/health 200</span>';
-  if(h.code) return '<span class="badge b-warn">/health '+h.code+'</span>';
-  return '<span class="badge b-warn">'+t("h_none")+'</span>';
-}
-function jobFor(target){
-  return (S?.jobs||[]).find(j=>j.target===target && ["queued","running"].includes(j.state));
-}
-
-function renderHeader(){
-  const g=S.gufo||{}, u=g.update||{}, c=g.checkout||{};
-  $("appver").textContent = t("appver", {v:S.app.version, port:S.app.port});
-  $("gufover").textContent = c.version_txt ? t("gufover", {v:c.version_txt, head:c.head||"?"}) : t("gufover_fallback");
-  $("ts").textContent = t("stand", {ts:S.ts})+(S.loading_any?t("loading"):"");
-  const b=$("upd-banner");
+// ---------------- Verdict-Zeile im Header ----------------
+function renderVerdict(){
+  const g=S.gufo||{}, u=g.update||{}, c=g.checkout||{}, r=S.resources||{}, m=r.mem;
+  let h="";
   if(u.available){
-    b.innerHTML='<span class="badge b-warn">'+t("upd_avail",{latest:esc(u.latest),inst:esc((u.installed||[]).join(", ")||"?")})+'</span> <button data-act="show-update">'+t("details")+'</button>';
+    h+='<span class="vchip warn">⬆ '+esc(t("v_gufo_upd",{latest:u.latest||"?"}))+'</span>';
   } else {
-    b.innerHTML='<span class="badge b-ok">'+t("upd_ok",{latest:esc(u.latest||"?")})+'</span>';
+    h+='<span class="vchip ok">● '+esc(t("v_gufo_ok",{v:c.version_txt||"gufo"}))+'</span>';
   }
+  if(m){
+    h+='<span class="vchip">'+esc(t("v_ram",{a:g1(m.mem_available_gib),t:g1(m.mem_total_gib)}))+'</span>';
+  }
+  if(r.vram_pct!=null){
+    h+='<span class="vchip'+(r.vram_pct>=90?" warn":"")+'">GPU '+r.vram_pct+' %</span>';
+  }
+  const n=(S.units||[]).filter(x=>x.active==="active"||x.active==="activating").length;
+  h+='<span class="vchip acc">'+esc(n===1?t("v_active",{n}):t("v_active_pl",{n}))+'</span>';
+  $("verdict").innerHTML=h;
+  $("appver").textContent=t("appver",{v:esc(S.app?.version||"?"),port:esc(S.app?.port||"?")});
+  $("ts").textContent=t("stand",{ts:S.ts})+(S.loading_any?t("loading"):"");
 }
 
 function renderErrors(){
@@ -291,6 +349,45 @@ function renderErrors(){
   $("errors").innerHTML = e.length ? '<div class="card"><b>'+t("err_title")+'</b><ul>'+e.map(x=>'<li>'+esc(x.ts)+" — "+esc(x.msg)+'</li>').join("")+'</ul></div>' : "";
 }
 
+// ---------------- Hero: aktiv + Ressourcen ----------------
+function stBadge(u){
+  const a=u.active, s=u.sub;
+  if(a==="active"&&s==="running") return '<span class="st ok"><span class="dot ok"></span>'+t("b_active")+'</span>';
+  if(a==="activating") return '<span class="st warn"><span class="dot warn"></span>'+t("b_starting")+'</span>';
+  if(a==="failed") return '<span class="st err"><span class="dot err"></span>'+t("b_failed")+'</span>';
+  if(a==="inactive"||a==="dead") return '<span class="st idle"><span class="dot idle"></span>'+t("b_inactive")+'</span>';
+  if(u.load==="not-found") return '<span class="st idle">'+t("b_na")+'</span>';
+  return '<span class="st idle"><span class="dot idle"></span>'+esc(a||"?")+"/"+esc(s||"")+'</span>';
+}
+function healthy(u){
+  const h=u.healthy;
+  if(!h) return '<span class="muted">–</span>';
+  if(h.code===200) return '<span class="st ok"><span class="dot ok"></span>200</span>';
+  if(h.code) return '<span class="st warn"><span class="dot warn"></span>'+h.code+'</span>';
+  return '<span class="st warn">'+t("h_none")+'</span>';
+}
+function jobFor(target){
+  return (S?.jobs||[]).find(j=>j.target===target && ["queued","running"].includes(j.state));
+}
+function renderActive(){
+  const act=(S.units||[]).filter(u=>u.active==="active"||u.active==="activating");
+  let h="";
+  if(!act.length){
+    h='<p class="muted">'+esc(t("hero_none"))+'</p>';
+  } else {
+    for(const u of act){
+      const j=jobFor(u.id);
+      const dis=j?' disabled title="'+t("job_running")+'"':"";
+      h+='<div class="rowline"><div style="flex:1;min-width:0"><span class="dot ok" style="margin-right:8px"></span><b class="uname">'+esc(u.unit.replace(/^gufo-/,""))+'</b>'
+        +'<span class="ulabel">'+esc(u.label||u.model_label||"")+'</span></div>'
+        +'<span class="num" style="display:flex;align-items:center;gap:10px;flex:none">'+(u.port?":"+u.port:"")+' '+healthy(u)+'</span>'
+        +(u.managed?'<button class="danger nw" data-act="unload" data-target="'+esc(u.id)+'"'+dis+'>Unload</button>':"")
+        +(j?' <span class="muted nw">'+esc(j.state)+'</span>':"")
+        +'</div>';
+    }
+  }
+  $("act").innerHTML=h;
+}
 function renderRes(){
   const r=S.resources||{}, m=r.mem;
   let h="";
@@ -298,14 +395,16 @@ function renderRes(){
     const used=g1(m.mem_total_gib-m.mem_available_gib);
     const pct=Math.round(used/m.mem_total_gib*100);
     const cls=pct>90?"err":pct>75?"warn":"";
-    h+='<div class="kv"><span>'+t("res_ram")+'</span><b>'+t("res_free",{a:m.mem_available_gib,t:m.mem_total_gib})+'</b></div>';
+    h='<div class="kpi">'+g1(m.mem_available_gib)+' <small>/ '+g1(m.mem_total_gib)+' GiB '+esc(LANG==="en"?"free":"frei")+'</small></div>';
     h+='<div class="bar"><i class="'+cls+'" style="width:'+pct+'%"></i></div>';
-    h+='<div class="kv muted"><span>'+t("res_used",{u:used,p:pct,su:g1(m.swap_used_gib),st:m.swap_total_gib})+'</span><span></span></div>';
+    h+='<div class="sub">'+esc(t("res_used",{u:used,p:pct,su:g1(m.swap_used_gib),st:m.swap_total_gib}))+'</div>';
   } else h+='<div class="warnbox">'+t("res_fail")+'</div>';
   const vp=r.vram_pct;
-  h+='<div class="kv"><span>'+t("res_gpu")+'</span><b'+(vp!=null&&vp>=90?' class="warn"':'')+'>'+(vp!=null?vp+" %":"n/a")+'</b></div>';
+  h+='<div class="rowline" style="margin-top:14px"><span class="seclabel" style="margin:0">'+esc(t("res_gpu"))+'</span>'
+    +'<b class="num"'+(vp!=null&&vp>=90?' style="color:var(--warn-text)"':'')+'>'+(vp!=null?vp+" %":"n/a")+'</b></div>';
+  if(vp!=null) h+='<div class="bar"><i class="'+(vp>=90?"warn":"")+'" style="width:'+vp+'%"></i></div>';
   const ports=Object.entries(r.ports||{});
-  h+='<div class="kv"><span>'+t("res_ports")+'</span><b>'+ports.length+'</b></div><div>';
+  h+='<div class="rowline" style="margin-top:12px"><span class="seclabel" style="margin:0">'+esc(t("res_ports"))+'</span><b class="num">'+ports.length+'</b></div><div>';
   for(const [p,v] of ports){
     h+='<span class="chip" title="'+esc(v.addr||"")+'">:'+esc(p)+' '+(v.proc?esc(v.proc)+' ('+v.pid+')':'<span class="muted">'+t("pid_unknown")+'</span>')+'</span>';
   }
@@ -313,38 +412,51 @@ function renderRes(){
   $("res").innerHTML=h;
 }
 
+// ---------------- Units-Tabelle (primary surface) ----------------
+function renderSvcFilter(){
+  $("svc-filter").innerHTML=["all","active","inactive"].map(f=>
+    '<button class="fchip'+(SVC_FILTER===f?" on":"")+'" data-act="svcfilter" data-f="'+f+'">'+esc(t("f_"+f))+'</button>').join("");
+}
 function renderSvc(){
+  renderSvcFilter();
   const H=t("svc_h");
-  let h='<div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th><th>'+H[3]+'</th><th>'+H[4]+'</th><th>'+H[5]+'</th><th>'+H[6]+'</th><th>'+H[7]+'</th></tr>';
-  for(const u of (S.units||[])){
+  const units=(S.units||[]).filter(u=>{
+    if(SVC_FILTER==="active") return u.active==="active"||u.active==="activating";
+    if(SVC_FILTER==="inactive") return !(u.active==="active"||u.active==="activating");
+    return true;
+  });
+  let h='<div class="twrap"><table><thead><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th><th class="num">'+H[3]+'</th><th>'+H[4]+'</th><th></th></tr></thead><tbody>';
+  for(const u of units){
     const j=jobFor(u.id);
+    const isActive=u.active==="active"||u.active==="activating";
     let act="";
     if(u.managed){
       const dis=j?' disabled title="'+t("job_running")+'"':"";
-      act = (u.active==="active"||u.active==="activating")
+      act = isActive
         ? '<button class="danger nw" data-act="unload" data-target="'+esc(u.id)+'"'+dis+'>Unload</button>'
         : '<button class="primary nw" data-act="load" data-target="'+esc(u.id)+'"'+dis+'>Load</button>';
       if(j) act+=' <span class="muted nw">'+esc(j.state)+'</span>';
     } else {
-      act='<span class="badge b-ro">'+t("ro")+'</span>';
+      act='<span class="st ro">'+t("ro")+'</span>';
     }
     const modelTxt = u.model_label || u.desc || "";
-    const noteTxt = u.note || "";
-    let noteHtml="";
-    if(noteTxt) noteHtml='<div class="muted clamp2" title="'+esc(noteTxt)+'">⚠ '+esc(noteTxt)+'</div>';
-    h+='<tr><td><b class="nw">'+esc(u.unit)+'</b>'
-      +(u.auto_discovered?' <span class="badge b-auto">auto'+(u.modality?' · '+esc(u.modality):'')+'</span>':'')
-      +(u.discovered?' <i class="muted">'+t("discovered")+"</i>":"")
-      +'<div class="muted clamp2" title="'+esc(u.label||modelTxt)+'">'+esc(u.label||"")+'</div>'+noteHtml+'</td>'
-      +'<td>'+badge(u)+'</td>'
-      +'<td class="nw">'+(u.port?':'+u.port:'–')+'</td>'
-      +'<td><div class="clamp3" title="'+esc(modelTxt)+'">'+esc(modelTxt)+'</div></td>'
-      +'<td class="nw">'+(u.resident_gib!=null?u.resident_gib+' GiB'+(u.resident_estimated?' <span class="muted">'+t("est")+'</span>':""):'–')+'</td>'
-      +'<td class="nw">'+(u.rss_gib!=null?g1(u.rss_gib)+' GiB':'–')+'</td>'
-      +'<td class="nw">'+healthy(u)+'</td>'
-      +'<td class="nw">'+act+'</td></tr>';
+    h+='<tr class="'+(isActive?"active":"")+'"><td><span class="uname">'+esc(u.unit)+'</span>'
+      +(u.auto_discovered?' <span class="st auto">auto'+(u.modality?' · '+esc(u.modality):'')+'</span>':"")
+      +(u.discovered?' <span class="muted">'+t("discovered")+"</span>":"")
+      +'<span class="ulabel" title="'+esc(u.label||modelTxt)+'">'+esc(u.label||"")+'</span></td>'
+      +'<td>'+stBadge(u)+'</td>'
+      +'<td class="num">'+(u.port?':'+u.port:'–')+'</td>'
+      +'<td class="num">'+(u.resident_gib!=null?u.resident_gib+' GiB'+(u.resident_estimated?' <span class="muted">'+t("est")+'</span>':""):'–')+'</td>'
+      +'<td>'+healthy(u)+'</td>'
+      +'<td class="nw">'+act+' <button data-act="rowexp" data-target="'+esc(u.id)+'" title="'+t("row_details")+'" style="min-height:26px;padding:2px 8px">▾</button></td></tr>';
+    h+='<tr class="exp" id="exp-'+esc(u.id)+'" hidden><td colspan="6">'
+      +'<b>'+t("row_model")+':</b> <code class="ell" style="max-width:520px">'+esc(modelTxt||"–")+'</code>'
+      +(u.note?' <span style="color:var(--warn-text)">⚠ '+esc(u.note)+'</span>':"")
+      +(u.rss_gib!=null?' · RSS '+g1(u.rss_gib)+' GiB':"")
+      +(u.log?' <button data-act="logunit" data-target="'+esc(u.unit)+'">'+t("row_log")+'</button>':"")
+      +'</td></tr>';
   }
-  $("svc").innerHTML=h+"</table></div>";
+  $("svc").innerHTML=h+"</tbody></table></div>";
 }
 
 function renderModels(){
@@ -352,15 +464,15 @@ function renderModels(){
   $("models-meta").textContent = m.loaded_at?("· "+t("stand",{ts:m.loaded_at}).replace(/^As of |^Stand /,"")+(m.loading?t("loading_short"):"")):"· "+t("loading_short");
   if(m.error){$("models").innerHTML='<div class="blockbox">'+esc(m.error)+'</div>';return;}
   const H=t("models_h");
-  let h='<div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th><th>'+H[3]+'</th><th>'+H[4]+'</th><th></th></tr>';
+  let h='<div class="twrap"><table><thead><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th><th>'+H[3]+'</th><th>'+H[4]+'</th><th></th></tr></thead><tbody>';
   for(const r of (m.rows||[])){
     const inst=r.status.includes("installed");
-    h+='<tr><td><code>'+esc(r.id)+'</code></td><td class="nw">'+esc(r.extension)+'</td><td class="nw">'+esc(r.size)+'</td><td class="nw">'
-      +(inst?'<span class="badge b-ok">'+esc(r.status)+'</span>':'<span class="badge b-idle">'+esc(r.status)+'</span>')+'</td>'
-      +'<td><div class="clamp2 muted" title="'+esc(r.desc)+'">'+esc(r.desc)+'</div></td>'
+    h+='<tr><td><code>'+esc(r.id)+'</code></td><td class="nw">'+esc(r.extension)+'</td><td class="num">'+esc(r.size)+'</td><td class="nw">'
+      +(inst?'<span class="st ok">'+esc(r.status)+'</span>':'<span class="st idle">'+esc(r.status)+'</span>')+'</td>'
+      +'<td><div class="muted" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(r.desc)+'">'+esc(r.desc)+'</div></td>'
       +'<td>'+(inst?"":'<button data-act="install_model" data-target="'+esc(r.id)+'">'+t("install")+'</button>')+'</td></tr>';
   }
-  $("models").innerHTML=h+"</table></div>";
+  $("models").innerHTML=h+"</tbody></table></div>";
 }
 
 function renderDisk(){
@@ -368,9 +480,9 @@ function renderDisk(){
   $("disk-meta").textContent = d.scanned_at?("· "+t("stand",{ts:d.scanned_at}).replace(/^As of |^Stand /,"")+(d.loading?t("scanning"):"")):"· "+t("scanning");
   const rows=(d.rows||[]).filter(r=>r.gib!=null).sort((a,b)=>b.gib-a.gib);
   const H=t("disk_h");
-  let h='<div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th></tr>';
-  for(const r of rows.slice(0,25)) h+='<tr><td><code>'+esc(r.path)+'</code></td><td class="nw">'+r.gib+' GiB</td></tr>';
-  $("disk").innerHTML=h+"</table></div>"+(rows.length>25?'<p class="muted">'+t("more",{n:rows.length-25})+'</p>':"");
+  let h='<div class="twrap"><table><thead><tr><th>'+H[0]+'</th><th class="num">'+H[1]+'</th></tr></thead><tbody>';
+  for(const r of rows.slice(0,25)) h+='<tr><td><code class="ell" style="max-width:640px" title="'+esc(r.path)+'">'+esc(r.path)+'</code></td><td class="num">'+r.gib+' GiB</td></tr>';
+  $("disk").innerHTML=h+"</tbody></table></div>"+(rows.length>25?'<p class="muted">'+t("more",{n:rows.length-25})+'</p>':"");
 }
 
 function renderExt(){
@@ -378,36 +490,47 @@ function renderExt(){
   $("ext-meta").textContent = e.loaded_at?("· "+t("stand",{ts:e.loaded_at}).replace(/^As of |^Stand /,"")+(e.loading?t("loading_short"):"")):"· "+t("loading_short");
   if(e.error){$("ext").innerHTML='<div class="blockbox">'+esc(e.error)+'</div>';return;}
   const H=t("ext_h");
-  let h='<div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th><th></th></tr>';
+  let h='<div class="twrap"><table><thead><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th><th></th></tr></thead><tbody>';
   for(const r of (e.rows||[])){
     const flags=[];
-    if(r.builtin) flags.push('<span class="badge b-idle nw">built-in '+esc(r.version||"")+'</span>');
-    if(r.installed) flags.push('<span class="badge b-ok nw">'+t("ext_installed",{v:esc(r.version||"")})+'</span>');
-    if(r.available) flags.push('<span class="badge b-idle nw" title="'+t("ext_avail_title")+'">'+t("ext_avail",{v:esc(r.version||"")})+'</span>');
-    if(r.needs_update) flags.push('<span class="badge b-warn nw">'+t("ext_upd")+'</span>');
-    if(r.newer) flags.push('<span class="badge b-idle nw" title="'+t("ext_newer_title")+'">'+t("ext_newer",{v:esc(r.newer)})+'</span>');
-    if(r.incompatible) flags.push('<span class="badge b-idle nw" title="'+esc(r.note)+'">incompatible</span>');
-    h+='<tr><td><b class="nw">'+esc(r.name)+'</b></td><td class="nw">'+flags.join(" ")+'</td>'
-      +'<td><div class="clamp2 muted" title="'+esc(r.desc)+'">'+esc(r.desc)+'</div></td>'
+    if(r.builtin) flags.push('<span class="st idle nw">built-in '+esc(r.version||"")+'</span>');
+    if(r.installed) flags.push('<span class="st ok nw">'+t("ext_installed",{v:esc(r.version||"")})+'</span>');
+    if(r.available) flags.push('<span class="st idle nw" title="'+t("ext_avail_title")+'">'+t("ext_avail",{v:esc(r.version||"")})+'</span>');
+    if(r.needs_update) flags.push('<span class="st warn nw">'+t("ext_upd")+'</span>');
+    if(r.newer) flags.push('<span class="st idle nw" title="'+t("ext_newer_title")+'">'+t("ext_newer",{v:esc(r.newer)})+'</span>');
+    if(r.incompatible) flags.push('<span class="st idle nw" title="'+esc(r.note)+'">incompatible</span>');
+    h+='<tr><td><b class="uname">'+esc(r.name)+'</b></td><td class="nw">'+flags.join(" ")+'</td>'
+      +'<td><div class="muted" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(r.desc)+'">'+esc(r.desc)+'</div></td>'
       +'<td>'+(r.needs_update?'<button data-act="update_extension" data-target="'+esc(r.name)+'">Update</button>':(r.available?'<button data-act="install_extension" data-target="'+esc(r.name)+'">'+t("install")+'</button>':""))+'</td></tr>';
   }
-  $("ext").innerHTML=h+"</table></div>";
+  $("ext").innerHTML=h+"</tbody></table></div>";
 }
 
+// ---------------- Update-Strip ----------------
 function renderUpd(){
   const g=S.gufo||{}, u=g.update||{}, rel=g.latest_release, c=g.checkout||{};
   const H=t("bin_h");
+  let line="";
+  if(u.available){
+    line='<span class="st warn"><span class="dot warn"></span>'+esc(t("upd_avail",{latest:u.latest||"?",inst:(u.installed||[]).join(", ")||"?"}))+'</span>';
+  } else {
+    line='<span class="st ok"><span class="dot ok"></span>'+esc(t("upd_ok",{latest:u.latest||"?"}))+'</span>';
+  }
+  line+='<span class="muted ell" style="max-width:420px" title="'+esc(c.path||"")+'">'+esc(c.version_txt||"?")+' @ '+(c.head||"?")+(c.dirty?' <span style="color:var(--err-text)">dirty!</span>':"")+'</span>';
+  if(rel) line+='<a href="'+esc(rel.url)+'" target="_blank" rel="noopener">'+esc(t("upd_latest",{tag:rel.tag,date:rel.date}))+'</a>';
+  line+='<button class="primary" data-act="update_gufo" data-target="latest">'+esc(t("upd_btn"))+'</button>';
+  $("upd-line").innerHTML=line;
   const chkTxt = c.exists
-    ? '<code>'+esc(c.path||"?")+'</code> '+(c.version_txt?esc(c.version_txt):"")+' @ '+(c.head||"?")+' ('+esc(c.branch||"?")+')'+(c.dirty?' <span class="badge b-err">dirty!</span>':'')
+    ? '<code>'+esc(c.path||"?")+'</code> '+(c.version_txt?esc(c.version_txt):"")+' @ '+(c.head||"?")+' ('+esc(c.branch||"?")+')'
     : '<span class="muted"><code>'+esc(c.path||"–")+'</code> (not found)</span>';
   let h='<div class="kv"><span>'+t("upd_checkout")+'</span><b>'+chkTxt+'</b></div>';
   h+='<div class="kv"><span>'+t("upd_remote")+'</span><b><code class="ell" title="'+esc(c.remote||"")+'">'+esc(c.remote||"–")+'</code></b></div>';
-  h+='<div class="kv"><span>'+t("upd_latest")+'</span><b class="nw">'+(rel?esc(rel.tag)+' ('+esc(rel.date)+') <a href="'+esc(rel.url)+'" target="_blank" rel="noopener">'+t("release")+'</a>':t("rel_fail"))+'</b></div>';
+  h+='<div class="kv"><span>'+t("upd_latest")+'</span><b class="nw">'+(rel?esc(rel.tag)+' ('+esc(rel.date)+')':'–')+'</b></div>';
   h+='<details><summary>'+t("rel_notes",{tag:esc(rel?rel.tag:"?")})+'</summary><pre>'+esc(rel?rel.excerpt:"–")+'</pre></details>';
-  h+='<h2 style="margin-top:12px">'+t("binaries")+'</h2><div class="twrap"><table><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th></tr>';
+  h+='<p class="seclabel" style="margin-top:12px">'+t("binaries")+'</p><div class="twrap"><table><thead><tr><th>'+H[0]+'</th><th>'+H[1]+'</th><th>'+H[2]+'</th></tr></thead><tbody>';
   for(const b of (g.binaries||[])) h+='<tr><td><code class="ell" style="max-width:300px" title="'+esc(b.path)+'">'+esc(b.path.replace(/^\/home\/[^/]+\//,"~/"))+'</code></td><td><span class="ell" style="max-width:210px" title="'+esc(b.version||"")+'">'+esc(b.ver_label||b.version||("rc="+b.rc))+'</span></td><td><span class="ell" style="max-width:220px" title="'+esc((b.in_use_by||[]).join(", "))+'">'+esc((b.in_use_by||[]).join(", ")||"–")+'</span></td></tr>';
-  h+='</table></div>';
-  h+='<p><button class="primary" data-act="update_gufo" data-target="latest">'+esc(t("upd_btn"))+'</button> <span class="muted">'+esc(t("upd_note"))+'</span></p>';
+  h+='</tbody></table></div>';
+  h+='<p class="muted">'+esc(t("upd_note"))+'</p>';
   $("upd").innerHTML=h;
 }
 
@@ -425,15 +548,19 @@ function renderJobs(){
   $("jobs").innerHTML = js.length ? '<div class="jobs">'+js.map(j=>
     '<span class="job"><b>'+esc(j.action)+'</b> '+esc(j.target)+' — '+esc(j.state)
     +(j.progress?progressHtml(j.progress):"")
-    +(j.error?' <span style="color:var(--err)">'+esc(j.error.slice(0,80))+'</span>':"")
+    +(j.error?' <span style="color:var(--err-text)">'+esc(j.error.slice(0,80))+'</span>':"")
     +' <button data-act="logjob" data-target="'+esc(j.id)+'">'+t("log_btn")+'</button></span>').join("")+'</div>'
     : '<span class="muted">'+t("jobs_none")+'</span>';
   $("eventpane").textContent=(S.events||[]).join("\n")||"–";
+  const last=js[0];
+  $("jobline").textContent = last
+    ? t("jobline",{a:esc(last.action),tgt:esc(last.target),s:esc(last.state)})
+    : t("jobline_none");
 }
 
 function renderAll(){
-  renderHeader(); renderErrors(); renderRes(); renderSvc();
-  renderModels(); renderDisk(); renderExt(); renderUpd(); renderJobs();
+  renderVerdict(); renderErrors(); renderActive(); renderRes(); renderSvc();
+  renderUpd(); renderModels(); renderDisk(); renderExt(); renderJobs();
   refreshLogOptions();
 }
 
@@ -508,7 +635,7 @@ async function doAction(pre){
     r=await resp.json();
   }catch(e){ r={ok:false,error:String(e)}; }
   const st=$("actstate");
-  if(!r.ok){ st.innerHTML='<span style="color:var(--err)">'+t("act_rejected")+esc(r.error||t("act_blocked"))+'</span>'; refresh(); return; }
+  if(!r.ok){ st.innerHTML='<span style="color:var(--err-text)">'+t("act_rejected")+esc(r.error||t("act_blocked"))+'</span>'; refresh(); return; }
   st.innerHTML='<span class="muted">'+t("act_job",{id:esc(r.job)})+'</span>';
   pollTimer=setInterval(()=>pollJob(r.job,st),1500);
   pollJob(r.job,st);
@@ -520,7 +647,7 @@ async function pollJob(jid,st){
   catch(e){ return; }
   if(!j) return;
   const icon={queued:"⏳",running:"⏳",ready:"✅",done:"✅",failed:"❌",timeout:"❌"}[j.state]||"•";
-  if(st) st.innerHTML=icon+' <b>'+esc(j.state)+'</b>'+(j.rc!=null?' (rc='+j.rc+")":"")+(j.error?' — <span style="color:var(--err)">'+esc(j.error)+'</span>':"")+(j.warning?' — <span style="color:var(--warn)">'+esc(j.warning)+'</span>':"");
+  if(st) st.innerHTML=icon+' <b>'+esc(j.state)+'</b>'+(j.rc!=null?' (rc='+j.rc+")":"")+(j.error?' — <span style="color:var(--err-text)">'+esc(j.error)+'</span>':"")+(j.warning?' — <span style="color:var(--warn-text)">'+esc(j.warning)+'</span>':"");
   if(["ready","done","failed","timeout"].includes(j.state)){
     if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
     if(st) st.insertAdjacentHTML("afterend",'<pre style="max-height:200px">'+esc((j.log_tail||"").slice(-3000))+'</pre><p><button onclick="closeModal();refresh()">'+t("close")+'</button> <button data-act="logjob" data-target="'+esc(j.id)+'">'+t("log_full")+'</button></p>');
@@ -533,8 +660,23 @@ document.addEventListener("click",ev=>{
   const b=ev.target.closest("button[data-act]");
   if(!b) return;
   const act=b.dataset.act, target=b.dataset.target;
+  if(act==="svcfilter"){ SVC_FILTER=b.dataset.f; renderSvc(); return; }
+  if(act==="rowexp"){
+    const row=$("exp-"+CSS.escape(target));
+    if(row) row.hidden=!row.hidden;
+    return;
+  }
+  if(act==="logunit"){
+    $("sec-ops").open=true;
+    const sel=$("logsrc"), val="unit:"+target;
+    if(![...sel.options].some(o=>o.value===val)) sel.add(new Option(target, val));
+    sel.value=val;
+    loadLog();
+    $("logpane").scrollIntoView({behavior:"smooth", block:"center"});
+    return;
+  }
   if(act==="logjob"){
-    closeModal();
+    $("sec-ops").open=true;
     const sel=$("logsrc"), val="job:"+target;
     if(![...sel.options].some(o=>o.value===val)) sel.add(new Option("JOB "+target, val));
     sel.value=val;
@@ -542,7 +684,7 @@ document.addEventListener("click",ev=>{
     $("logpane").scrollIntoView({behavior:"smooth", block:"center"});
     return;
   }
-  if(act==="show-update"){ document.querySelector("#upd").scrollIntoView({behavior:"smooth"}); return; }
+  if(act==="show-update"){ $("upd-details").open=true; $("sec-upd").scrollIntoView({behavior:"smooth"}); return; }
   if(act==="load"||act==="unload"){ const u=(S.units||[]).find(x=>x.id===target); openAction(act,target,u?u.label:target); return; }
   if(act==="install_model"){ openAction("install_model",target,t("act_model")); return; }
   if(act==="install_extension"){ openAction("install_extension",target,t("act_ext")); return; }
