@@ -1193,6 +1193,7 @@ def auto_managed_models() -> list[dict]:
 
     ports_cfg = dict(DEFAULT_MODALITY_PORTS)
     ports_cfg.update({str(k): int(v) for k, v in (auto_cfg.get("ports") or {}).items()})
+    extra_args_cfg = auto_cfg.get("extra_args") or {}
     host = str(auto_cfg.get("host") or "127.0.0.1")
     binp = gufo_bin()
 
@@ -1238,6 +1239,9 @@ def auto_managed_models() -> list[dict]:
         if not has_model_arg:
             args.extend(["-m", str(mdir)])
         args.extend(["--served-model-name", mid, "-i", host, "-p", str(port)])
+        mod_extra = extra_args_cfg.get(modality) or []
+        if isinstance(mod_extra, list):
+            args.extend(str(x) for x in mod_extra)
 
         disk_gib = round(total_bytes / (1024 ** 3), 1) if total_bytes > 0 else 0.0
         res_gib = round(max(1.0, disk_gib * 1.15 + 0.5), 1) if disk_gib > 0 else None

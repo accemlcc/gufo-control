@@ -57,6 +57,11 @@ auto_managed:
     rerank: 8098
     video: 8099
     decision: 8100
+  # Optional per-modality CLI flags appended to auto-managed `gufo serve` commands:
+  # extra_args:
+  #   llm:
+  #     - "--cache-ram-bytes"
+  #     - "off"
 
 # --------------------------------------------------------------------------- #
 # Managed services (Load / Unload buttons)
