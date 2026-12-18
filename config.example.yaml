@@ -150,6 +150,65 @@ managed:
   #   side_effects:
   #     - "Stops other running gufo units listed in script_stops before starting"
 
+  # Example 4: NemoChonk on gfx1151. Build Gufo with the nemochonk extension
+  # and create ~/gufo-cache-nemochonk before enabling. Unload other services
+  # on port 8101 first. This direct launch leaves external clients unchanged.
+  # - id: nemochonk
+  #   label: "Mistral 5 Nano — NemoChonk 95B-A7B MXFP4 (256K, Q4, MTP, Vision)"
+  #   unit: gufo-nemochonk.service
+  #   kind: direct
+  #   bin: ~/work/gufo/build/nemochonk/gufo
+  #   args:
+  #     - serve
+  #     - llm
+  #     - -m
+  #     - ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+  #     - --mmproj
+  #     - ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+  #     - --dense-quant
+  #     - q4
+  #     - --nemochonk-attention
+  #     - all
+  #     - --speculative
+  #     - mtp
+  #     - --mtp-drafts
+  #     - "3"
+  #     - --mtp-policy
+  #     - conservative
+  #     - --reasoning-effort
+  #     - high
+  #     - -c
+  #     - "262144"
+  #     - --sessions
+  #     - "2"
+  #     - --max-output-bytes
+  #     - "33554432"
+  #     - --request-timeout-ms
+  #     - "0"
+  #     - --stall-timeout-ms
+  #     - "300000"
+  #     - --cache-ram-bytes
+  #     - "off"
+  #     - --cache-disk
+  #     - ~/gufo-cache-nemochonk
+  #     - --cache-disk-bytes
+  #     - "34359738368"
+  #     - -i
+  #     - 127.0.0.1
+  #     - -p
+  #     - "8101"
+  #   port: 8101
+  #   host: 127.0.0.1
+  #   model_label: "NemoChonk-Nano-95B-A7B-Preview MXFP4 + mmproj BF16"
+  #   model_path: ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF
+  #   resident_gib: 66
+  #   resident_estimated: true
+  #   start_timeout_s: 300
+  #   log: ~/gufo-nemochonk.log
+  #   script_stops: []
+  #   side_effects:
+  #     - "Starts gufo-nemochonk.service and uses up to 32 GiB of disk cache"
+
 # --------------------------------------------------------------------------- #
 # Read-only units (status visible in UI, no Start/Stop buttons)
 # --------------------------------------------------------------------------- #
