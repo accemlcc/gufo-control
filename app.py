@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -411,8 +412,88 @@ def msg(code: str, lang: str = "en", **kw) -> str:
 # Config / Logging
 # --------------------------------------------------------------------------- #
 
+def validate_config(raw: dict) -> None:
+    """Reject malformed config before it can partially replace live settings."""
+    if not isinstance(raw, dict):
+        raise ValueError("config.yaml must contain a mapping")
+    for section in ("app", "gufo", "update", "resources", "helper", "auto_managed"):
+        if not isinstance(raw.get(section, {}), dict):
+            raise ValueError(f"{section} must be a mapping")
+    for section in ("managed", "readonly"):
+        entries = raw.get(section, [])
+        if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+            raise ValueError(f"{section} must be a list of mappings")
+    resources = raw.get("resources", {})
+    for key, default, cast in (
+        ("headroom_factor", 1.2, float),
+        ("reserve_gib", 8.0, float),
+        ("vram_warn_pct", 90, int),
+    ):
+        try:
+            cast(resources.get(key, default))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"resources.{key} must be numeric") from exc
+    for key in ("swap_headroom", "strict"):
+        if key in resources and not isinstance(resources[key], bool):
+            raise ValueError(f"resources.{key} must be a boolean")
+    app = raw.get("app", {})
+    if "port" in app:
+        try:
+            port = int(app["port"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("app.port must be a valid port") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError("app.port must be between 1 and 65535")
+    auto = raw.get("auto_managed", {})
+    ports = auto.get("ports", {})
+    if ports is None:
+        ports = {}
+    if not isinstance(ports, dict):
+        raise ValueError("auto_managed.ports must be a mapping")
+    for name, port in ports.items():
+        try:
+            int(port)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"auto_managed.ports.{name} must be numeric") from exc
+    helper = raw.get("helper", {})
+    endpoints = helper.get("endpoints", [])
+    if endpoints is None:
+        endpoints = []
+    if not isinstance(endpoints, list) or any(not isinstance(e, dict) for e in endpoints):
+        raise ValueError("helper.endpoints must be a list of mappings")
+    for key in ("max_tool_rounds", "llm_timeout_s"):
+        if key in helper:
+            try:
+                int(helper[key])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"helper.{key} must be an integer") from exc
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+
+
 def load_config() -> dict:
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    validate_config(raw)
     def exp(p):
         return os.path.expanduser(p) if isinstance(p, str) else p
     for sec in ("gufo", "update"):
@@ -454,14 +535,21 @@ def reload_config() -> None:
     global CFG, HELPER_CFG, RES, HEADROOM_FACTOR, RESERVE_GIB, VRAM_WARN_PCT
     global SWAP_HEADROOM, STRICT_HEADROOM
     new = load_config()
+    new_helper = new.get("helper") or {}
+    new_res = new.get("resources", {})
+    new_headroom = float(new_res.get("headroom_factor", 1.2))
+    new_reserve = float(new_res.get("reserve_gib", 8))
+    new_vram_warn = int(new_res.get("vram_warn_pct", 90))
+    new_swap = new_res.get("swap_headroom", True)
+    new_strict = new_res.get("strict", False)
     CFG = new
-    HELPER_CFG = CFG.get("helper") or {}
-    RES = CFG.get("resources", {})
-    HEADROOM_FACTOR = float(RES.get("headroom_factor", 1.2))
-    RESERVE_GIB = float(RES.get("reserve_gib", 8))
-    VRAM_WARN_PCT = int(RES.get("vram_warn_pct", 90))
-    SWAP_HEADROOM = bool(RES.get("swap_headroom", True))
-    STRICT_HEADROOM = bool(RES.get("strict", False))
+    HELPER_CFG = new_helper
+    RES = new_res
+    HEADROOM_FACTOR = new_headroom
+    RESERVE_GIB = new_reserve
+    VRAM_WARN_PCT = new_vram_warn
+    SWAP_HEADROOM = new_swap
+    STRICT_HEADROOM = new_strict
     with _HELPER_PICK_LOCK:
         _HELPER_PICK.clear()
 
@@ -1379,9 +1467,11 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
         st = unit_state(unit)
         ports, perr = port_map()
         if perr:
-            res["warnings"].append(msg("port-scan-partial", lang, err=perr))
+            res["blocking"].append({"code": "port-scan",
+                                    "message": msg("port-scan-partial", lang, err=perr)})
         if st.get("ActiveState") in ("active", "activating"):
             res["ok"] = True
+            res["noop"] = True
             res["summary"] = [msg("noop-running", lang, unit=unit, sub=st.get("SubState"))]
             return res
         res["summary"] = [
@@ -1426,10 +1516,12 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
                     if match["gib"] < 0.5 and Path(mp).is_dir():
                         res["warnings"].append(msg("dir-nearly-empty", lang, gib=match["gib"]))
         pm = ports.get(int(entry.get("port", -1)))
-        if pm and pm.get("pid"):
-            res["blocking"].append({"code": "port",
-                                    "message": msg("port-busy", lang, port=entry["port"], pid=pm["pid"],
-                                                   proc=pm.get("proc"))})
+        if pm:
+            message = msg(
+                "port-busy", lang, port=entry["port"],
+                pid=pm.get("pid") or "?", proc=pm.get("proc") or "?"
+            )
+            res["blocking"].append({"code": "port", "message": message})
         for b in _active_stops(entry, lang):
             res["warnings"].append(b["message"])
             res["ack_required"].append(b["ack"])
@@ -1465,6 +1557,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             res["warnings"].append(msg("note", lang, note=entry["note"]))
         if st.get("LoadState") == "not-found" or st.get("ActiveState") in ("inactive", "failed"):
             res["ok"] = True
+            res["noop"] = True
             res["summary"].append(msg("noop-not-running", lang))
             return res
         res["ok"] = True
@@ -1485,6 +1578,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             return res
         if "installed" in row["status"]:
             res["ok"] = True
+            res["noop"] = True
             res["summary"] = [msg("noop-installed", lang, target=target, status=row["status"])]
             return res
         res["summary"] = [
@@ -1590,6 +1684,7 @@ def preflight(action: str, target: str, acks: list | None = None, lang: str = "e
             return res
         if row["installed"]:
             res["ok"] = True
+            res["noop"] = True
             res["summary"] = [msg("noop-ext-installed", lang, target=target,
                                   ver=row.get("version") or "")]
             return res
@@ -1641,12 +1736,24 @@ def _job_set(jid: str, **kw) -> None:
 
 
 def _tail(path: str, n: int = 120) -> str:
-    if not path:
+    if not path or n <= 0:
         return ""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        return "".join(lines[-n:])
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            chunks = []
+            newlines = 0
+            while pos > 0 and newlines <= n:
+                size = min(8192, pos)
+                pos -= size
+                f.seek(pos)
+                chunk = f.read(size)
+                chunks.append(chunk)
+                newlines += chunk.count(b"\n")
+        data = b"".join(reversed(chunks))
+        lines = data.splitlines(keepends=True)
+        return b"".join(lines[-n:]).decode("utf-8", "replace")
     except OSError:
         return ""
 
@@ -1673,6 +1780,7 @@ def start_job(action: str, target: str, pre: dict, lang: str = "en"):
                      "steps": [], "summary": pre.get("summary", []),
                      "warnings": pre.get("warnings", []), "error": None,
                      "warning": None, "lang": lang,
+                     "noop": bool(pre.get("noop")),
                      "log": str(JOBS_DIR / f"{jid}.log")}
         JOB_ORDER.append(jid)
         del JOB_ORDER[:-50]
@@ -1788,8 +1896,11 @@ def _monitor_load(entry: dict, lang: str = "en") -> str:
 
 def _job_runner(jid: str, action: str, target: str, lang: str = "en") -> None:
     _job_set(jid, state="running")
-    entry = managed_by_id(target) if action in ("load", "unload") else None
     try:
+        if JOBS[jid].get("noop"):
+            _job_set(jid, state="done", rc=0, ended=now_ts())
+            return
+        entry = managed_by_id(target) if action in ("load", "unload") else None
         with open(JOBS[jid]["log"], "w", encoding="utf-8") as logfh:
             if action == "load":
                 if entry["kind"] == "script":
@@ -2033,6 +2144,8 @@ def build_status() -> dict:
     rels, r_loading = cached("releases", 1800, collect_releases)
     disk, d_loading = cached("disk", 600, scan_disk)
     disc_u, u_loading = cached("discovered_units", 60, list_units_gufo)
+    if not isinstance(disc_u, list):
+        disc_u = []
 
     managed_list = all_managed()
     readonly_list = CFG.get("readonly", [])
@@ -2103,6 +2216,7 @@ def build_status() -> dict:
 
     chk = (versions or {}).get("checkout", {})
     releases = (rels or {}).get("releases", [])
+    release_error = (rels or {}).get("error")
     latest = releases[0]["tag"] if releases else None
     installed_set = set()
     if chk.get("version_txt"):
@@ -2114,12 +2228,7 @@ def build_status() -> dict:
     max_inst = max(installed_set, key=semver) if installed_set else None
     update_avail = bool(latest and (not max_inst or semver(latest) > semver(max_inst)))
 
-    events = []
-    try:
-        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
-            events = f.readlines()[-12:]
-    except OSError:
-        pass
+    events = _tail(LOG_PATH, 12).splitlines()
 
     with JOBS_LOCK:
         jobs = [dict(JOBS[j]) for j in JOB_ORDER[-8:]][::-1]
@@ -2141,6 +2250,7 @@ def build_status() -> dict:
             "checkout": chk, "binaries": binaries,
             "latest_release": releases[0] if releases else None,
             "releases": releases,
+            "release_error": release_error,
             "update": {"available": update_avail,
                        "installed": sorted(installed_set, key=semver, reverse=True),
                        "latest": latest},
@@ -2691,8 +2801,9 @@ def apply_proposal(pid: str, lang: str) -> dict:
                 parsed = yaml.safe_load(new_txt)
                 if not isinstance(parsed, dict):
                     return {"ok": False, "error": "Proposed config.yaml did not parse as a YAML mapping"}
-            except yaml.YAMLError as exc:
-                return {"ok": False, "error": f"Proposed config.yaml has invalid YAML: {exc}"}
+                validate_config(parsed)
+            except (yaml.YAMLError, ValueError, TypeError) as exc:
+                return {"ok": False, "error": f"Proposed config.yaml is invalid: {exc}"}
         elif p["kind"] == "script":
             try:
                 chk = subprocess.run(["bash", "-n"], input=new_txt, capture_output=True, text=True, timeout=10)
@@ -2702,12 +2813,23 @@ def apply_proposal(pid: str, lang: str) -> dict:
             except OSError:
                 pass
         bak = path.with_name(path.name + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
-        bak.write_text(txt, encoding="utf-8")
-        path.write_text(new_txt, encoding="utf-8")
+        try:
+            bak.write_text(txt, encoding="utf-8")
+            _atomic_write_text(path, new_txt)
+        except OSError as exc:
+            return {"ok": False, "error": f"Could not write proposal: {exc}"}
+        if p["kind"] == "config":
+            try:
+                reload_config()
+            except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
+                try:
+                    _atomic_write_text(path, txt)
+                except OSError as restore_exc:
+                    return {"ok": False, "error": f"Could not reload config ({exc}); restore failed ({restore_exc})"}
+                return {"ok": False, "error": f"Could not reload config: {exc}"}
         p["used"] = True
         kind, ppath = p["kind"], str(path)
     if kind == "config":
-        reload_config()
         note = msg("prop-applied-config", lang, bak=str(bak))
     else:
         note = msg("prop-applied-script", lang, path=ppath, bak=str(bak))

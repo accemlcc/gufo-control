@@ -29,6 +29,7 @@ h1 .appv{font-size:11.5px;font-weight:400;color:var(--faint);margin-left:8px}
 .vchip{display:inline-flex;gap:6px;align-items:center;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--raised);border:1px solid var(--line);color:var(--body);white-space:nowrap}
 .vchip.ok{background:var(--ok-soft);color:var(--ok-text);border-color:transparent}
 .vchip.warn{background:var(--warn-soft);color:var(--warn-text);border-color:transparent}
+.vchip.err{background:var(--err-soft);color:var(--err-text);border-color:transparent}
 .vchip.acc{background:var(--accent-soft);color:var(--accent);border-color:transparent}
 #ts{margin-left:auto;color:var(--faint);font-size:12px;white-space:nowrap}
 #langbtn{margin-left:10px}
@@ -326,7 +327,9 @@ function api(path, opts) {
 function renderVerdict(){
   const g=S.gufo||{}, u=g.update||{}, c=g.checkout||{}, r=S.resources||{}, m=r.mem;
   let h="";
-  if(u.available){
+  if(g.release_error){
+    h+='<span class="vchip err" title="'+esc(g.release_error)+'">'+esc(t("rel_fail"))+'</span>';
+  } else if(u.available){
     h+='<span class="vchip warn">⬆ '+esc(t("v_gufo_upd",{latest:u.latest||"?"}))+'</span>';
   } else {
     h+='<span class="vchip ok">● '+esc(t("v_gufo_ok",{v:c.version_txt||"gufo"}))+'</span>';
@@ -722,7 +725,7 @@ function showTab(name){
   $("tab-chat").hidden = dash;
   $("tabbtn-dash").classList.toggle("on", dash);
   $("tabbtn-chat").classList.toggle("on", !dash);
-  if(!dash && !CHAT_SID) chatLoadSession();
+  if(!dash && !$("chatlog").children.length) chatLoadSession();
 }
 $("tabbtn-dash").addEventListener("click",()=>showTab("dash"));
 $("tabbtn-chat").addEventListener("click",()=>showTab("chat"));
@@ -812,8 +815,10 @@ async function chatLoadSession(){
   const forceWelcome = new URLSearchParams(location.search).get("welcome")==="1";
   try{
     const s=await (await api("/api/chat/sessions")).json();
-    if(!forceWelcome && s.ok && (s.sessions||[]).length){
-      CHAT_SID=s.sessions[0].id; localStorage.setItem("gufo-chat-sid",CHAT_SID);
+    const sessions = s.ok ? (s.sessions||[]) : [];
+    const selected = sessions.find(x=>x.id===CHAT_SID) || sessions[0];
+    if(!forceWelcome && selected){
+      CHAT_SID=selected.id; localStorage.setItem("gufo-chat-sid",CHAT_SID);
       const h=await (await api("/api/chat/history?id="+encodeURIComponent(CHAT_SID))).json();
       for(const m of (h.messages||[])) chatBubble(m.role==="user"?"user":"helper", esc(m.content));
     }
